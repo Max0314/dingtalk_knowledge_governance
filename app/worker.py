@@ -38,7 +38,7 @@ def main() -> None:
         if settings.demo_mode: seed_demo(db)
         # The scan worker owns SyncRun rows. A realtime restart must never mark
         # its concurrently running scan as interrupted or delete queued walks.
-        swept = sweep_stale_runs(db, sync_runs=False, bridge_walks=False)
+        swept = sweep_stale_runs(db, sync_runs=False, bridge_walks=False, review_jobs=not settings.metadata_only)
         if swept:
             logger.info("requeued %s interrupted realtime job(s)", swept)
     # Audit gets the earlier boot tick and runs FIRST in the loop: it is the

@@ -17,6 +17,7 @@
 | 文档 | 用途 | 注意事项 |
 | --- | --- | --- |
 | [bi_center 导出契约](bi-center-export-contract.md) | 本服务向 bi_center 提供数据的接口 | 以发布版本的契约测试和实现核对，不代替组织权威来源 |
+| [内网采集恢复与 BI 主动推送方案](bi-center-push-and-metadata-collection-plan.md) | 恢复元数据采集、主动推送统计及 BI 看板更新的完整实施设计 | 设计文档，尚未实施；AI 自动评审和通知继续暂停 |
 | [评分规则映射](scoring-standard-v1.1-mapping.md) | 评分标准和维度映射 | 文体/档位随不可变评审实例留痕；当前生产评审仍暂停 |
 | [增量口径设计](incremental-design.md) | 历史基线/实时增量及统计设计背景 | 核对当期代码、主基线与研发范围；不代表扫描已启用 |
 

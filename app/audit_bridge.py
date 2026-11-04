@@ -243,6 +243,8 @@ def _route_review_event(db: Session, settings: Settings, doc: Document,
     no-body debt quiet while ensuring a real upload/overwrite is immediate and
     an online edit still uses the merge window.
     """
+    if getattr(settings, "metadata_only", False) or not settings.review_enabled:
+        return
     from .service import is_review_excluded_workspace, is_robot_uploader
 
     kind = _action_kind(event)
@@ -330,13 +332,18 @@ def _upsert_audit_document(db: Session, settings: Settings, event: FileAuditEven
     # 绝不改写上传人——通知与统计都按上传人归属。
     filled_creator = False
     if is_new:
-        doc.uploader_key = node.get("creator_id") or event.operator_user_id or ""
+        doc.uploader_key = node.get("creator_id") or ("" if getattr(settings, "metadata_only", False) else event.operator_user_id) or ""
         filled_creator = True
     elif not doc.uploader_key and node.get("creator_id"):
         doc.uploader_key = node.get("creator_id") or ""
         filled_creator = True
     doc.last_modifier_key = event.operator_user_id or doc.last_modifier_key or ""
-    if filled_creator:
+    if not doc.source_creator_key and node.get("creator_id"):
+        doc.source_creator_key = node["creator_id"]
+        doc.source_creator_kind = node.get("creator_kind") or "unknown"
+    from .metadata_mode import database_now
+    doc.metadata_applied_at = database_now(db)
+    if filled_creator and not getattr(settings, "metadata_only", False):
         identity: dict = {}
         if doc.uploader_key:
             identity_input = ({"userId": doc.uploader_key} if doc.uploader_key.isdigit()
@@ -411,6 +418,16 @@ def _handle_delete_restore(db: Session, settings: Settings, event: FileAuditEven
         return
     event.matched_node_id = node_id
     event.match_status = "confirmed"
+    if getattr(settings, "metadata_only", False):
+        from .metadata_mode import database_now
+        doc.metadata_applied_at = database_now(db)
+        doc.is_deleted = kind == "delete"
+        doc.deleted_at = utcnow() if doc.is_deleted else None
+        doc.watch_misses = 0
+        _finish(db, event, "deleted" if doc.is_deleted else "restored")
+        key = "deleted" if doc.is_deleted else "restored"
+        summary[key] = summary.get(key, 0) + 1
+        return
     if kind == "delete":
         doc.is_deleted = True
         doc.deleted_at = utcnow()
@@ -457,6 +474,9 @@ def _try_finish_confirmed(db: Session, event: FileAuditEvent, settings: Settings
     doc = db.get(Document, event.matched_node_id)
     if doc is None:
         return False
+    if getattr(settings, "metadata_only", False):
+        _finish(db, event, "metadata_applied_review_paused")
+        return True
     if kind == "metadata":
         _finish(db, event, "metadata_applied")
         return True
@@ -631,7 +651,7 @@ def process_audit_events(db: Session, settings: Settings, *, drain_walks: bool =
     events = db.scalars(select(FileAuditEvent).where(FileAuditEvent.processed.is_(False))
                         .order_by(FileAuditEvent.gmt_create).limit(BATCH)).all()
     summary = {"events": len(events), "wiki_events": 0, "matched": 0, "confirmed": 0, "walks": []}
-    cutoff_ms = _cutoff_ms(settings.audit_review_since)
+    cutoff_ms = None if getattr(settings, "metadata_only", False) else _cutoff_ms(settings.audit_review_since)
     snapshot_id = _latest_snapshot_id(db)
     queued: set[str] = set()  # 本轮事务内的巡走去重
     wiki_events: list[FileAuditEvent] = []
