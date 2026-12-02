@@ -11,7 +11,9 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+import httpx
 from sqlalchemy import delete, select, text, update
+from .api_usage import LOCAL_WAIT_CODES
 from .bi_models import BIDirtyScope, BIProjectionState, BIPushOutbox, BIPushPayload, BIPushState
 from .bi_materialize import dirty_plan, month_inputs, publish_partitions, read_meta
 from .bi_projection import enqueue, install_change_hooks, project_dirty, seed_slice
@@ -20,7 +22,8 @@ from .bi_push_contract import canonical, partition_manifest, state_hash
 from .bi_snapshot import SnapshotUnavailable
 from .config import get_settings
 from .db import SessionLocal, Workspace, engine, init_db, utcnow
-from .integrations import DingtalkClient
+from .dingtalk_rate import UPSTREAM_WAIT_CODES
+from .integrations import DingtalkClient, IntegrationError
 from .metadata_mode import naive
 from .service import workspace_name_is_ignored
 
@@ -141,7 +144,17 @@ async def build_cycle(sessions, settings, remote, allow_empty=False):
     # and cannot advance projections during identity HTTP. Newly collected raw
     # nodes stay queued for the next batch; they must not starve publication of
     # the current, already committed and internally consistent aggregate view.
-    await refresh_registry(sessions, settings)
+    try:
+        await refresh_registry(sessions, settings)
+    except (IntegrationError, httpx.RequestError) as exc:
+        code = getattr(exc, 'code', 'dingtalk_network_error')
+        if isinstance(exc, IntegrationError) and code not in LOCAL_WAIT_CODES and code not in UPSTREAM_WAIT_CODES:
+            raise
+        with sessions() as db:
+            registry = db.get(BIPushState, 1)
+            if not registry or registry.workspace_registry_ready_at is None:
+                raise
+        logger.info('workspace registry refresh deferred: %s', code)
     await refresh_versions(sessions, remote)
     with sessions() as db:
         plan = dirty_plan(db, settings, allow_pending_projection=True)

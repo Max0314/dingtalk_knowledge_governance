@@ -69,3 +69,49 @@ def test_http_hook_paces_exact_dingtalk_hosts_and_redirects_only(monkeypatch,tmp
                 await client.get(url)
     asyncio.run(exercise())
     assert paced==[5,5,5] and seen[-1]=='api.dingtalk.com'
+
+
+@pytest.mark.parametrize(('status', 'body', 'code', 'is_global'), [
+    (429, {}, 'dingtalk_rate_limited', True),
+    (403, {'code': 'Forbidden.AccessDenied.QpsLimitForAppkeyAndApi'}, 'dingtalk_rate_limited', False),
+    (403, {'code': 'Forbidden.UserPermissionDenied'}, 'dingtalk_upstream_permission_wait', False),
+    (503, {}, 'dingtalk_upstream_unavailable', False),
+    (403, {'message': '企业本月 OpenAPI 调用量已达上限'}, 'dingtalk_org_month_exhausted', True),
+])
+def test_provider_wait_stops_repeat_requests_and_preserves_other_hosts(tmp_path, monkeypatch, status, body, code, is_global):
+    requests = []
+    audit = 'https://api.dingtalk.com/v1.0/exclusive/fileAuditLogs'
+    search = 'https://api.dingtalk.com/v2.0/storage/dentries/search'
+    settings = Settings(_env_file=None, dingtalk_rate_dir=str(tmp_path), dingtalk_app_key='synthetic')
+
+    class Transport(httpx.MockTransport):
+        def __init__(self, **kwargs):
+            super().__init__(self.handle)
+
+        def handle(self, request):
+            requests.append(str(request.url))
+            if str(request.url) == audit:
+                return httpx.Response(status, json=body, headers={'Retry-After': '75'})
+            return httpx.Response(200, json={})
+
+    monkeypatch.setattr('httpx._client.AsyncHTTPTransport', Transport)
+
+    async def exercise():
+        async with http_client.outbound_client(settings) as client:
+            with pytest.raises(IntegrationError) as got:
+                await client.get(audit)
+            assert got.value.code == code
+            assert got.value.retry_after >= 74
+        async with http_client.outbound_client(settings) as restarted:
+            with pytest.raises(IntegrationError, match='按断点'):
+                await restarted.get(audit)
+            if is_global:
+                with pytest.raises(IntegrationError):
+                    await restarted.get(search)
+            else:
+                await restarted.get(search)
+            await restarted.get('https://bi.invalid/status')
+
+    asyncio.run(exercise())
+    expected = [audit, 'https://bi.invalid/status'] if is_global else [audit, search, 'https://bi.invalid/status']
+    assert requests == expected

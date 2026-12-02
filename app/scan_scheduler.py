@@ -11,6 +11,7 @@ from sqlalchemy import select, text
 
 from .api_usage import CST, scan_budget
 from .db import ApiUsage, AuditState, ScanCycle, ScanTask, SyncRun, utcnow
+from .dingtalk_rate import UPSTREAM_WAIT_CODES, upstream_wait
 from .integrations import IntegrationError
 from .service import resolve_watch_targets, watch_workspace
 from .scan_models import ScanProgress
@@ -70,10 +71,13 @@ async def run_scan_slice_async(db, settings, *, force=False, expected_month=None
             return {"status": "idle", "walked": []}
         if cycle is not None and cycle.status != "running":
             return {"status": cycle.status, "month": month, "walked": []}
-        used = db.get(ApiUsage, (datetime.now(CST).strftime('day:%Y-%m-%d'), 'total'))
-        if (used.calls if used else 0) >= max(0, settings.dingtalk_daily_limit - settings.scan_daily_reserve):
-            db.rollback()
-            return {'status': 'daily_budget_wait', 'month': month, 'walked': []}
+        if settings.dingtalk_daily_limit:
+            used = db.get(ApiUsage, (datetime.now(CST).strftime('day:%Y-%m-%d'), 'total'))
+            if (used.calls if used else 0) >= max(0, settings.dingtalk_daily_limit - settings.scan_daily_reserve):
+                db.rollback()
+                return {'status': 'daily_budget_wait', 'month': month, 'walked': []}
+        if any(upstream_wait(settings, name) for name in ('wiki.nodes', 'wiki.workspaces', 'oauth.accessToken')):
+            return {'status': 'rate_limit_wait', 'month': month, 'walked': []}
         with scan_budget(month):
             if cycle is None:
                 db.commit()
@@ -151,10 +155,10 @@ async def run_scan_slice_async(db, settings, *, force=False, expected_month=None
                     task.next_attempt_at = tomorrow.astimezone(timezone.utc).replace(tzinfo=None)
                 walked.append({"workspace_id": task.workspace_id, "status": task.status,
                                "attempts": task.attempts, "error_code": task.error_code})
-                if task.error_code.startswith("dingtalk_budget_"):
+                if task.error_code.startswith('dingtalk_budget_') or task.error_code.startswith('dingtalk_org_review_required'):
                     cycle.status, cycle.finished_at = "budget_exhausted", utcnow()
                 db.commit()
-                if task.error_code.startswith('dingtalk_rate_limited'):
+                if task.error_code.split(':', 1)[0] in UPSTREAM_WAIT_CODES:
                     break
                 if cycle.status != "running" or len(walked) >= max(1, settings.watch_slice_size):
                     break

@@ -151,19 +151,22 @@ KG_STREAM_ENABLED=false
 
 | 配置 | 基线值 | 范围 |
 | --- | ---: | --- |
-| `KG_DINGTALK_DAILY_LIMIT` | 100000 | 纳入计数的总请求每日预算 |
-| `KG_DINGTALK_MONTHLY_LIMIT` | 120000 | 总请求每月预算 |
-| `KG_DINGTALK_NODES_MONTHLY_LIMIT` | 100000 | 节点列表每月预算 |
-| `KG_DINGTALK_SEARCH_DAILY_LIMIT` | 500 | 文件搜索每日预算 |
-| `KG_DINGTALK_SEARCH_MONTHLY_LIMIT` | 10000 | 文件搜索每月预算 |
-| `KG_DINGTALK_AUDIT_DAILY_LIMIT` | 2000 | 专属版文件审计日志每日预算 |
+| `KG_DINGTALK_MONTHLY_LIMIT` | 800000 | 全部钉钉请求共用的月度总上限 |
+| `KG_DINGTALK_ORG_REVIEW_AT` | 400000 | 达到此计数需先核对组织剩余额度 |
+| `KG_DINGTALK_ORG_APPROVED_MONTH` | 空 | 核对钉钉组织余量后填北京时间 `YYYY-MM`，仅当月放行至总上限 |
+| `KG_DINGTALK_DAILY_LIMIT` | 0 | 兼容旧的总日额配置，0 时只记录统计 |
+| `KG_DINGTALK_NODES_MONTHLY_LIMIT` | 0 | 兼容旧的节点列表月额，0 时只记录统计 |
+| `KG_DINGTALK_SEARCH_DAILY_LIMIT` / `KG_DINGTALK_SEARCH_MONTHLY_LIMIT` | 0 / 0 | 兼容旧的搜索单项额度 |
+| `KG_DINGTALK_AUDIT_DAILY_LIMIT` | 0 | 兼容旧的审计日志日额 |
 | `KG_SCAN_MAX_API_CALLS` | 100000 | 同月校准周期总请求预算 |
 | `KG_SCAN_DAILY_RESERVE` / `KG_SCAN_MONTHLY_RESERVE` | 5000 / 10000 | 全量为增量保留的总请求预算 |
 | `KG_SCAN_DAYS` | 10 | 每月从 10 日起允许自动建立一轮 |
 | `KG_SCAN_MAX_ATTEMPTS` / `KG_SCAN_RETRY_SECONDS` | 3 / 900 | 每库最多 3 次尝试，失败约 15/30 分钟退避 |
 | `KG_BRIDGE_LOCATOR_MAX_ATTEMPTS` / `KG_BRIDGE_LOCATOR_RETRY_SECONDS` | 3 / 600 | 事件定位最多 3 次，失败约 10/20 分钟退避 |
 
-这些是本服务的请求预算，不是钉钉购买额度。提额必须审批，0 不是合法的禁用限额方式。请求在 MySQL 中先原子预留再发出，重启不清零；计数数据库不可用则拒绝外呼。超限错误为 `dingtalk_budget_exhausted`，计数不可用为 `dingtalk_budget_unavailable`。
+额度诊断按本服务发出的请求尝试计数，钉钉组织实际计量以开发者平台「资源管理」为准。发布时需明确覆盖已有部署中的旧日限和单项值。到 40 万次后返回 `dingtalk_org_review_required`，由运维在组织资源页面核对可用量及其他应用的月末预留，再写入当月放行配置并重建运行中的三个角色。次月自动恢复复核要求。达到总上限返回 `dingtalk_budget_exhausted`。MySQL 先原子预留，重启保留计数，计数不可用时停止外呼。
+
+采集端对钉钉明确的月度组织超额、限流和权限/服务异常记有期限的共享暂停状态，沿用已有的宿主限速目录。日志只写范围、原因码和恢复时间。钉钉组织资源页面仍由运维核对。回滚同时恢复旧 Compose 配额配置和旧镜像，保留计数及采集断点。
 
 `scan_cycles` 和 `scan_tasks` 保存月度周期及逐库进度。生产元数据模式已按页持久化断点，失败/中断继续成功页之后的目录，不重扫成功库；成功切片和可恢复中断不增加失败尝试。真实失败最多3次。调用量由目录、分页和其他请求决定，不是一个知识库一次调用；单轮实际量查看 `scan:YYYY-MM`。
 

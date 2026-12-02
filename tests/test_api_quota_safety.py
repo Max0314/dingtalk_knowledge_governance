@@ -49,6 +49,35 @@ def test_budget_is_atomic_shared_and_persistent(isolated):
         assert len(rows) == 4 and all(r.calls == 5 for r in rows)
 
 
+def test_shared_month_budget_keeps_breakdown_and_approval_expires(isolated, tmp_path, monkeypatch):
+    class Clock(datetime):
+        value = datetime(2026, 12, 2, tzinfo=api_usage.CST)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.value.astimezone(tz)
+
+    monkeypatch.setattr(api_usage, 'datetime', Clock)
+    settings = production(dingtalk_monthly_limit=5, dingtalk_org_review_at=3, dingtalk_rate_dir=str(tmp_path))
+    for interface in ('storage.search', 'storage.search', 'exclusive.fileAuditLogs'):
+        api_usage.reserve_call(settings, interface)
+    with pytest.raises(IntegrationError) as exc:
+        api_usage.reserve_call(settings, 'wiki.nodes')
+    assert exc.value.code == 'dingtalk_org_review_required'
+
+    approved = settings.model_copy(update={'dingtalk_org_approved_month': '2026-12'})
+    api_usage.reserve_call(approved, 'wiki.nodes')
+    api_usage.reserve_call(approved, 'exclusive.fileAuditLogs')
+    with pytest.raises(IntegrationError) as exc:
+        api_usage.reserve_call(approved, 'storage.search')
+    assert exc.value.code == 'dingtalk_budget_exhausted'
+    with isolated() as db:
+        assert db.get(ApiUsage, ('month:2026-12', 'total')).calls == 5
+        assert db.get(ApiUsage, ('day:2026-12-02', 'storage.search')).calls == 2
+    Clock.value = datetime(2027, 1, 1, 1, tzinfo=api_usage.CST)
+    assert api_usage.monthly_budget(approved, Clock.value) == 3
+
+
 def test_per_scan_budget_survives_a_new_context(isolated):
     settings = production(scan_max_api_calls=2)
     for _ in range(2):

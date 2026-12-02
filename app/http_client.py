@@ -2,10 +2,16 @@
 from __future__ import annotations
 
 import ssl
+from datetime import datetime, timedelta, timezone
+import logging
 
 import httpx
 
 from .config import Settings
+from .dingtalk_errors import PAUSE_INTERFACES, retry_after, upstream_block
+
+logger = logging.getLogger('kg.dingtalk')
+DINGTALK_HOSTS = frozenset({'api.dingtalk.com', 'oapi.dingtalk.com'})
 
 
 class _HostTLSAsyncTransport(httpx.AsyncBaseTransport):
@@ -36,11 +42,44 @@ class _HostTLSAsyncTransport(httpx.AsyncBaseTransport):
 def outbound_client(settings: Settings, *, timeout: float = 5.0,
                     follow_redirects: bool = False) -> httpx.AsyncClient:
     async def pace(request):
-        if request.url.host in {'api.dingtalk.com', 'oapi.dingtalk.com'}:
-            from .dingtalk_rate import acquire
+        if request.url.host in DINGTALK_HOSTS:
+            from .dingtalk_rate import acquire, guard_upstream
+            interface = PAUSE_INTERFACES.get(request.url.path)
+            guard_upstream(settings, interface)
             await acquire(settings)
+            guard_upstream(settings, interface)
+
+    async def remember_block(response):
+        url = response.request.url
+        if settings.demo_mode or url.host not in DINGTALK_HOSTS:
+            return
+        if response.status_code < 400 and not (url.host == 'oapi.dingtalk.com' and url.path.startswith('/topapi/')):
+            return
+        from .api_usage import CST, _reset_at
+        from .dingtalk_rate import guard_upstream, remember_upstream_wait
+
+        await response.aread()
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        block = upstream_block(response, payload if isinstance(payload, dict) else {}, PAUSE_INTERFACES.get(url.path))
+        if not block:
+            return
+        scope, code, seconds = block
+        if seconds is None:
+            until = _reset_at('month:', datetime.now(CST))
+        else:
+            delay = retry_after(response.headers.get('retry-after')) or seconds
+            if code == 'dingtalk_upstream_permission_wait':
+                delay = max(seconds, delay)
+            until = datetime.now(timezone.utc) + timedelta(seconds=delay)
+        remember_upstream_wait(settings, scope, code, until)
+        logger.warning('DingTalk pause scope=%s code=%s until=%s', scope or 'all', code, until.isoformat())
+        guard_upstream(settings, PAUSE_INTERFACES.get(url.path))
+
     options = {"timeout": timeout, "follow_redirects": follow_redirects,
-               "event_hooks": {"request": [pace]}}
+               "event_hooks": {"request": [pace], "response": [remember_block]}}
     if not settings.tls_insecure_hosts:
         return httpx.AsyncClient(**options)
     transport = _HostTLSAsyncTransport(set(settings.tls_insecure_hosts.split(",")))

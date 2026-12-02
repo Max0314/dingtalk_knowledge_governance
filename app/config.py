@@ -97,12 +97,14 @@ class Settings(BaseSettings):
     scan_daily_reserve: int = Field(default=5000, ge=0)
     scan_monthly_reserve: int = Field(default=10000, ge=0)
     # HTTP attempts, shared by all processes/restarts; not billing receipts.
-    dingtalk_daily_limit: int = Field(default=100000, ge=1)
-    dingtalk_monthly_limit: int = Field(default=120000, ge=1)
-    dingtalk_nodes_monthly_limit: int = Field(default=100000, ge=1)
-    dingtalk_search_daily_limit: int = Field(default=2000, ge=1)
-    dingtalk_search_monthly_limit: int = Field(default=10000, ge=1)
-    dingtalk_audit_daily_limit: int = Field(default=2000, ge=1)
+    dingtalk_daily_limit: int = Field(default=0, ge=0)
+    dingtalk_monthly_limit: int = Field(default=800000, ge=1)
+    dingtalk_nodes_monthly_limit: int = Field(default=0, ge=0)
+    dingtalk_search_daily_limit: int = Field(default=0, ge=0)
+    dingtalk_search_monthly_limit: int = Field(default=0, ge=0)
+    dingtalk_audit_daily_limit: int = Field(default=0, ge=0)
+    dingtalk_org_review_at: int = Field(default=400000, ge=1)
+    dingtalk_org_approved_month: str = Field(default="", pattern=r"^(?:\d{4}-(?:0[1-9]|1[0-2]))?$")
     dingtalk_qps: int = Field(default=5, ge=1, le=10)
     dingtalk_rate_dir: str = ''
     bridge_walks_enabled: bool = False

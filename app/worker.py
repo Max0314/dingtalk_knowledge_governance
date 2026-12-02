@@ -4,6 +4,7 @@ from .audit_bridge import process_audit_events
 from .audit_pull import run_audit_pull
 from .config import get_settings
 from .db import SessionLocal, init_db
+from .integrations import IntegrationError
 from .notify import process_pending_notifications
 from .service import harvest_due_reviews, process_next_job, seed_demo, sweep_stale_runs
 from .stream import start_stream_consumer
@@ -48,13 +49,19 @@ def main() -> None:
     next_bridge_at = time.time() + 6 if settings.bridge_enabled else None
     while True:
         if next_audit_at is not None and time.time() >= next_audit_at:
+            retry_at = None
             try:
                 with SessionLocal() as db:
                     audit = run_audit_pull(db, settings)
                 logger.info("audit pull: %s", audit)
+            except IntegrationError as exc:
+                retry_at = getattr(exc, 'retry_at', None)
+                logger.warning('audit pull postponed or failed: code=%s retry_at=%s', exc.code, retry_at)
             except Exception as exc:
                 logger.warning("audit pull failed: %s", type(exc).__name__)
             next_audit_at = time.time() + max(120, settings.audit_pull_interval_seconds)
+            if retry_at:
+                next_audit_at = max(next_audit_at, retry_at.timestamp())
         if next_bridge_at is not None and time.time() >= next_bridge_at:
             try:
                 with SessionLocal() as db:

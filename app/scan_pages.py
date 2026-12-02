@@ -11,6 +11,7 @@ from .integrations import IntegrationError
 from .metadata_mode import database_now, naive
 from .scan_models import ScanDirectory, ScanPageToken, ScanProgress, ScanSeen
 from .dingtalk_errors import diagnostic_detail
+from .dingtalk_rate import UPSTREAM_WAIT_CODES
 
 
 async def _directory_page(client, settings, workspace_id, parent, token):
@@ -241,7 +242,8 @@ async def _watch_paged(db, settings, workspace_id, space, mode, client, resume_r
             db.commit()
             return run
         code = exc.code if isinstance(exc, IntegrationError) else 'scan_page_failed'
-        run.status = 'paused' if code == 'dingtalk_scan_daily_reserved' else 'failed'
+        paused = code == 'dingtalk_scan_daily_reserved' or (code in UPSTREAM_WAIT_CODES and getattr(exc, 'retry_at', None))
+        run.status = 'paused' if paused else 'failed'
         run.error_code = f'{code}:{exc.status_code}'[:64] if isinstance(exc, IntegrationError) else code
         run.error_detail = diagnostic_detail(exc)
         run.finished_at = utcnow()

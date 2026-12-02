@@ -38,7 +38,8 @@ from .db import (BridgeWalk, Document, FileAuditEvent, HistoricalFileNode, Histo
                  ReviewJob, SpaceMap, Workspace, utcnow)
 from .fileclass import classify, review_classes
 from .integrations import BiCenterClient, DingtalkClient, IntegrationError
-from .api_usage import budget_wait_until
+from .api_usage import LOCAL_WAIT_CODES, budget_wait_until
+from .dingtalk_rate import UPSTREAM_WAIT_CODES
 from .service import MODIFY_MERGE_WINDOW_SECONDS, watch_workspace, workspace_name_is_ignored
 
 logger = logging.getLogger("kg.bridge")
@@ -888,24 +889,26 @@ def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool 
                          func.trim(FileAuditEvent.action_view).in_(tuple(REVIEW_ACTIONS_EXACT | MODIFY_ACTIONS_EXACT)))
     locate_order = (FileAuditEvent.last_attempt_at.is_(None).desc(),
                     FileAuditEvent.last_attempt_at.asc(), FileAuditEvent.gmt_create.desc())
-    native_candidates = db.scalars(
-        select(FileAuditEvent).where(*candidate_conditions, native_review)
-        .order_by(*locate_order).limit(WIKI_LOCATE_NATIVE_RESERVED)).all()
-    other_candidates = db.scalars(
-        select(FileAuditEvent).where(*candidate_conditions, ~native_review)
-        .order_by(*locate_order).limit(WIKI_LOCATE_BUDGET - WIKI_LOCATE_NATIVE_RESERVED)).all()
-    candidates = native_candidates + other_candidates
-    if len(candidates) < WIKI_LOCATE_BUDGET:
-        selected_ids = [event.id for event in candidates]
-        fill_conditions = list(candidate_conditions)
-        if selected_ids:
-            fill_conditions.append(FileAuditEvent.id.not_in(selected_ids))
-        candidates += db.scalars(
-            select(FileAuditEvent).where(*fill_conditions)
-            .order_by(*locate_order).limit(WIKI_LOCATE_BUDGET - len(candidates))).all()
-    if settings.bridge_locator_enabled and candidates:
-        if _budget_is_waiting(db, settings, 'storage.search', summary):
-            candidates = []
+    candidates = []
+    if settings.bridge_locator_enabled and not any(
+        _budget_is_waiting(db, settings, interface, summary)
+        for interface in ('storage.search', 'wiki.batchQuery')
+    ):
+        native_candidates = db.scalars(
+            select(FileAuditEvent).where(*candidate_conditions, native_review)
+            .order_by(*locate_order).limit(WIKI_LOCATE_NATIVE_RESERVED)).all()
+        other_candidates = db.scalars(
+            select(FileAuditEvent).where(*candidate_conditions, ~native_review)
+            .order_by(*locate_order).limit(WIKI_LOCATE_BUDGET - WIKI_LOCATE_NATIVE_RESERVED)).all()
+        candidates = native_candidates + other_candidates
+        if len(candidates) < WIKI_LOCATE_BUDGET:
+            selected_ids = [event.id for event in candidates]
+            fill_conditions = list(candidate_conditions)
+            if selected_ids:
+                fill_conditions.append(FileAuditEvent.id.not_in(selected_ids))
+            candidates += db.scalars(
+                select(FileAuditEvent).where(*fill_conditions)
+                .order_by(*locate_order).limit(WIKI_LOCATE_BUDGET - len(candidates))).all()
     if settings.bridge_locator_enabled and candidates:
         client = DingtalkClient(settings)
         operator = settings.dingtalk_sync_operator_id
@@ -945,6 +948,8 @@ def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool 
 
             async def _bounded(event: FileAuditEvent):
                 async with semaphore:
+                    if summary.get('budget_wait_reason') in UPSTREAM_WAIT_CODES:
+                        return event, None, None, None
                     # Reserve only when a concurrency slot is actually available.
                     # Waiting tasks canceled at the deadline did not call DingTalk.
                     prior = (event.locate_attempts, event.last_attempt_at)
@@ -1101,16 +1106,19 @@ def _budget_is_waiting(db, settings, interface, summary):
 
 
 def _defer_budget(event, prior, exc, summary):
-    if exc.code not in ('dingtalk_budget_exhausted', 'dingtalk_budget_unavailable', 'dingtalk_rate_unavailable'):
+    if exc.code not in LOCAL_WAIT_CODES and exc.code not in UPSTREAM_WAIT_CODES:
         return False
     event.locate_attempts, event.last_attempt_at = prior
     event.next_locate_at = getattr(exc, 'retry_at', None) or utcnow() + timedelta(seconds=60)
     summary['budget_deferred'] = summary.get('budget_deferred', 0) + 1
+    summary['budget_wait_reason'] = exc.code
     return True
 
 
 def _refresh_confirmed_metadata(db, settings, summary):
     """Node identity is not proof that this event's metadata was refreshed."""
+    if _budget_is_waiting(db, settings, 'wiki.batchQuery', summary):
+        return
     now = utcnow()
     rows = db.scalars(select(FileAuditEvent).where(
         *_metadata_window(settings),
@@ -1125,8 +1133,6 @@ def _refresh_confirmed_metadata(db, settings, summary):
     rows = [e for e in rows if _action_kind(e) in {"review", "modify", "metadata"}]
     if not rows:
         return
-    if _budget_is_waiting(db, settings, 'wiki.batchQuery', summary):
-        return
     prior = {e.id: (e.locate_attempts, e.last_attempt_at) for e in rows}
     for e in rows:
         e.last_attempt_at = now
@@ -1137,7 +1143,7 @@ def _refresh_confirmed_metadata(db, settings, summary):
     try:
         nodes = asyncio.run(DingtalkClient(settings).batch_query_wiki_nodes(ids, settings.dingtalk_sync_operator_id))
     except IntegrationError as exc:
-        if exc.code in ('dingtalk_budget_exhausted', 'dingtalk_budget_unavailable', 'dingtalk_rate_unavailable'):
+        if exc.code in LOCAL_WAIT_CODES or exc.code in UPSTREAM_WAIT_CODES:
             for e in rows:
                 _defer_budget(e, prior[e.id], exc, summary)
             db.commit()

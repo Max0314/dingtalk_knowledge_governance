@@ -7,7 +7,7 @@ import os
 from datetime import datetime
 from uuid import UUID
 from sqlalchemy import case, func, select, union_all
-from .api_usage import CST, usage_status
+from .api_usage import CST, monthly_budget, usage_status
 from .bi_models import ScanRecoveryRun
 from .db import AuditState, Document, HistoricalFileNode, ScanCycle, ScanTask, SyncRun, SessionLocal, Workspace, utcnow
 from .metadata_mode import naive
@@ -36,11 +36,17 @@ def budget_preflight(db, settings, ids):
     calls = {(r['period'], r['interface']): r['calls'] for r in usage['items']}
     now = datetime.now(CST)
     day, month = now.strftime('day:%Y-%m-%d'), now.strftime('month:%Y-%m')
-    daily_remaining = max(0, settings.dingtalk_daily_limit - settings.scan_daily_reserve - calls.get((day, 'total'), 0))
-    remaining = min(settings.dingtalk_monthly_limit - settings.scan_monthly_reserve - calls.get((month, 'total'), 0),
-                    settings.dingtalk_nodes_monthly_limit - calls.get((month, 'wiki.nodes'), 0),
+    remaining = min(monthly_budget(settings, now) - settings.scan_monthly_reserve - calls.get((month, 'total'), 0),
                     settings.scan_max_api_calls - calls.get((now.strftime('scan:%Y-%m'), 'total'), 0))
-    capacity = max(1, settings.dingtalk_daily_limit - settings.scan_daily_reserve)
+    if settings.dingtalk_nodes_monthly_limit:
+        remaining = min(remaining, settings.dingtalk_nodes_monthly_limit - calls.get((month, 'wiki.nodes'), 0))
+    if settings.dingtalk_daily_limit:
+        daily = settings.dingtalk_daily_limit - settings.scan_daily_reserve
+        daily_remaining = max(0, daily - calls.get((day, 'total'), 0))
+        capacity = max(1, daily)
+    else:
+        daily_remaining = max(0, remaining)
+        capacity = max(1, daily_remaining)
     minimum_days = 1 + math.ceil(max(0, estimate - daily_remaining)/capacity)
     return {'estimatedCalls': estimate, 'remainingCalls': max(0, remaining), 'dailyRemainingCalls': daily_remaining,
             'estimatedMinimumDays': minimum_days, 'daysLeftInMonth': calendar.monthrange(now.year, now.month)[1] - now.day + 1,
