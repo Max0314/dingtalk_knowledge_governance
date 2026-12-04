@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>钉钉知识库治理</title>
 <link rel="icon" type="image/png" href="assets/brand/app-icon.png?v=20260818a">
-<link rel="stylesheet" href="styles.css?v=20261105-status">
+<link rel="stylesheet" href="styles.css?v=20261204-explorer6">
 <script>
 /* 首屏并发：总览接口在这里就发出，而不是等 1MB 的 echarts 下载+解析完、
    app.js 执行、再串行等一次 auth/me 之后才开始。未登录时这次预取拿到 401
@@ -19,7 +19,7 @@ window.__boot=(!location.hash||/^#\/?overview$/.test(location.hash))?fetch('api/
     <button class="icon-btn menu-btn" id="menuBtn" aria-label="菜单">☰</button>
     <div class="app-brand">
       <img class="brand-img" src="assets/brand/app-icon.png?v=20260818a" alt="logo">
-      <div class="brand-text"><b>钉钉知识库治理</b><small>入库可追溯 · 质量可评审 · 增量可统计</small></div>
+      <div class="brand-text"><b>钉钉知识库治理</b></div>
     </div>
     <div class="header-actions">
       <span class="status-pill" id="scopePill" role="button" tabindex="0" title="登记数量与本轮同步进度分别统计；点击刷新">正在读取知识库状态…</span>
@@ -28,22 +28,18 @@ window.__boot=(!location.hash||/^#\/?overview$/.test(location.hash))?fetch('api/
   </header>
   <aside class="app-sidebar" id="sidebar">
     <nav>
-      <div class="nav-group"><div class="nav-group-title">数据洞察</div>
-        <button class="nav active" data-view="overview"><span class="nav-ico">▣</span>知识库总览</button>
-        <button class="nav" data-view="increments"><span class="nav-ico">◫</span>数据看板</button>
-      </div>
-      <div class="nav-group"><div class="nav-group-title">治理</div>
-        <button class="nav" data-view="documents"><span class="nav-ico">▤</span>文档列表</button>
-        <button class="nav" data-view="reviews"><span class="nav-ico">✓</span>评审记录</button>
-        <button class="nav" data-view="rules"><span class="nav-ico">✎</span>评分规则</button>
+      <div class="nav-group"><div class="nav-group-title">工作台</div>
+        <button class="nav active" data-view="overview"><span class="nav-ico" aria-hidden="true">▣</span>知识库看板</button>
+        <button class="nav" data-view="documents"><span class="nav-ico" aria-hidden="true">▤</span>文档检索</button>
         <button class="nav" data-view="workspaces"><span class="nav-ico">◈</span>知识库管理</button>
+        <button class="nav" data-view="reviews"><span class="nav-ico">✓</span>历史评审</button>
       </div>
-      <div class="nav-group"><div class="nav-group-title">系统</div>
+      <details class="nav-group nav-admin"><summary><span class="nav-ico" aria-hidden="true">⚙</span>运营设置</summary>
+        <button class="nav" data-view="rules"><span class="nav-ico">✎</span>评分规则</button>
         <button class="nav" data-view="models"><span class="nav-ico">✦</span>模型配置</button>
-        <button class="nav" data-view="diagnostics"><span class="nav-ico">◎</span>连接诊断</button>
-      </div>
+        <button class="nav" data-view="diagnostics"><span class="nav-ico">◎</span>运行状态</button>
+      </details>
     </nav>
-    <div class="side-foot">正文不落库<br><small>评审期间仅内存 / tmpfs</small></div>
   </aside>
   <div class="sidebar-backdrop" id="backdrop"></div>
   <main class="app-main"><div id="runtimeNotice" class="runtime-notice" role="status" hidden></div><div id="app" class="page-shell">
@@ -60,6 +56,7 @@ window.__boot=(!location.hash||/^#\/?overview$/.test(location.hash))?fetch('api/
   </div></main>
 </div>
 <div id="toast" class="toast"></div>
-<script src="app.js?v=20261105-status"></script>
+<script src="explore.js?v=20261204-explorer6"></script>
+<script src="app.js?v=20261204-explorer6"></script>
 </body>
 </html>

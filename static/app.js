@@ -25,7 +25,7 @@ const api=async(url,options={})=>{
 };
 // Each region owns its request: same-page filtering must also be last-wins.
 const regionRequests=new Map();
-async function regionFetch(name,url,onRetry){
+async function regionFetch(name,url,onRetry,{onError}={}){
   const previous=regionRequests.get(name);if(previous)previous.abort();
   const current=new AbortController(),parent=navAbort;regionRequests.set(name,current);
   const cancel=()=>current.abort();if(parent){if(parent.signal.aborted)cancel();else parent.signal.addEventListener('abort',cancel,{once:true})}
@@ -33,12 +33,13 @@ async function regionFetch(name,url,onRetry){
     if(current.signal.aborted||regionRequests.get(name)!==current||parent!==navAbort)return null;
     return data;
   }catch(e){if(!aborted(e)&&regionRequests.get(name)===current&&parent===navAbort){
+    if(onError){onError(e.message);return null}
     toast(e.message);
-    const targets={'increments-tree':'#treeCard','increments-org':'#orgCard','file-results':'#bl-results','person-panel':'#personPanel'};
+    const targets={'increments-tree':'#treeCard','file-results':'#bl-results','person-panel':'#personPanel'};
     const box=targets[name]&&document.querySelector(targets[name]);
     if(box){let notice=box.querySelector('[data-load-error]');if(!notice){notice=document.createElement('div');notice.dataset.loadError='true';notice.className='empty';box.prepend(notice)}
       notice.textContent='加载失败：'+e.message+'。';const retry=document.createElement('button');retry.className='secondary';retry.textContent='重试';notice.append(retry);
-      retry.onclick=()=>{notice.remove();if(onRetry)onRetry();else if(name==='increments-tree')renderTreeSection();else if(name==='increments-org')renderOrgSection();else if(name==='file-results')blSearch()};}
+      retry.onclick=()=>{notice.remove();if(onRetry)onRetry();else if(name==='increments-tree')renderTreeSection();else if(name==='file-results')blSearch()};}
   }return null}
   finally{if(parent)parent.signal.removeEventListener('abort',cancel)}
 }
@@ -59,7 +60,7 @@ const TRIGGER_ZH={audit:'审计事件确认（上传/覆盖）',modify_merged:'�
 const triggerText=v=>TRIGGER_ZH[v]||v||'—';
 const NOTE_ZH={no_numeric_id:'历史记录缺少正文下载键',unsupported:'格式不支持提取',too_large:'文件过大',disabled:'正文提取未启用',empty_download:'下载为空',extract_empty:'提取结果为空'};
 const noteText=v=>!v?'':(NOTE_ZH[v]||(String(v).startsWith('fetch_failed')?'正文下载失败':v));
-const COLOR={routine:'#2563eb',bulk:'#f59e0b'};
+const COLOR={routine:'#087f75',bulk:'#a5b7e4'};
 function toast(msg){const x=document.querySelector('#toast');x.textContent=msg;x.classList.add('show');setTimeout(()=>x.classList.remove('show'),2800)}
 
 function beijingTime(value){
@@ -91,7 +92,13 @@ async function refreshRuntimeStatus(){
       state.runtime=d;
       pill.textContent=`已登记 ${nf(d.registered_workspaces)} 库`;
       pill.title=`本轮同步：成功 ${nf(d.scan.succeeded)} / 共 ${nf(d.scan.total)} 库，未完成 ${nf(d.scan.remaining)} 库（失败 ${nf(d.scan.failed)} 库）；登记不代表已同步完成。点击刷新。`;
-      if(notice){notice.hidden=false;notice.textContent=`知识库变动采集${d.audit_enabled?'运行中':'已暂停'}；AI 自动评审${d.review_enabled?'运行中':'已暂停，保留历史评审记录'}；通知${d.notify_enabled?'运行中':'已暂停'}。全量补采${d.scan.enabled?'已启用':'已暂停'}${d.scan.remaining?`，本轮 ${nf(d.scan.remaining)} 库未完成`:'。'}`;}
+      if(notice){
+        const statuses=[d.audit_through?`已采集至 ${beijingTime(d.audit_through).slice(0,-3)}`:`增量采集${d.audit_enabled?'运行中':'已暂停'}`];
+        if(d.bi_updated_at)statuses.push(`BI 更新于 ${beijingTime(d.bi_updated_at).slice(0,-3)}`);
+        else if(d.bi_enabled)statuses.push('BI 等待首批更新');
+        statuses.push(`AI 自动评审${d.review_enabled?'运行中':'已暂停'}`,`通知${d.notify_enabled?'运行中':'已暂停'}`);
+        notice.hidden=false;notice.textContent=statuses.join('  ·  ');
+      }
     }catch(e){if(state.loginRedirecting)return;pill.textContent='知识库状态暂不可用';pill.title='点击重试';
       if(notice){notice.hidden=false;notice.textContent='运行状态暂不可用，可点击顶部知识库状态重试。';}}
     finally{clearTimeout(timer);runtimeRequest=null}
@@ -123,6 +130,7 @@ const chartObserver=window.ResizeObserver?new ResizeObserver(entries=>{
     if(c&&!c.isDisposed())requestAnimationFrame(()=>{if(!c.isDisposed())c.resize()})})}):null;
 if(!chartObserver)window.addEventListener('resize',()=>charts.forEach(c=>c.resize()));
 function untrack(c){const el=c&&!c.isDisposed()&&c.getDom();if(el&&chartObserver)chartObserver.unobserve(el)}
+function disposeChart(id){const c=charts.get(id);if(c){untrack(c);c.dispose();charts.delete(id)}}
 function disposeCharts(){charts.forEach(c=>{untrack(c);c.dispose()});charts.clear()}
 function renderChart(id,option){const el=document.getElementById(id);if(!el)return;if(!window.echarts){el.textContent='正在加载图表…';ensureCharts().then(()=>{if(el.isConnected)renderChart(id,option)}).catch(e=>{if(el.isConnected)el.textContent=e.message+' 数据见页面表格。'});return}
   let c=charts.get(id);
@@ -142,8 +150,7 @@ function stackedOption(rows,{zoom=false}={}){return{
     {name:'日常新增',type:'bar',stack:'total',barMaxWidth:28,data:rows.map(r=>r.routine),itemStyle:{color:COLOR.routine}},
     {name:'批量导入',type:'bar',stack:'total',barMaxWidth:28,data:rows.map(r=>r.bulk_import),itemStyle:{color:COLOR.bulk,borderRadius:[3,3,0,0]}},
   ]}}
-/* 图表下钻交互（参考 ai_code_review_web）：点击柱体下钻；点击 x 轴标签区下钻
-   对应类目；点击图表空白处回退一级。 */
+/* 下钻覆盖每个时间区间的绘图区和轴标签，适合折线、小柱体和触屏。 */
 function bindChartDrill(id,{keys,labels,onDrill,onBack}){const c=charts.get(id);if(!c){const el=document.getElementById(id);if(el)ensureCharts().then(()=>{if(el.isConnected&&charts.has(id))bindChartDrill(id,{keys,labels,onDrill,onBack})}).catch(()=>{});return}
   // These instances are reused when drilling; do not accumulate handlers.
   c.off('click');const previousZr=c.getZr&&c.getZr();
@@ -152,14 +159,14 @@ function bindChartDrill(id,{keys,labels,onDrill,onBack}){const c=charts.get(id);
     if(p.componentType==='xAxis'){const i=labels.indexOf(String(p.value??p.name??''));if(i>=0&&keys[i]!=null)onDrill(keys[i]);return}
     if(p.componentType==='series'&&keys[p.dataIndex]!=null)onDrill(keys[p.dataIndex])});
   const zr=c.getZr&&c.getZr();if(!zr||!zr.on)return;
-  const handler=p=>{if(p.target)return;
+  const handler=p=>{
     let rect=null;try{rect=c.getModel().getComponent('grid',0)?.coordinateSystem?.getRect?.()||null}catch(e){rect=null}
-    if(rect&&onDrill){const y=p.offsetY;
-      if(y>=rect.y+rect.height&&y<=rect.y+rect.height+42){
-        let v=null;try{v=c.convertFromPixel({xAxisIndex:0},[p.offsetX,y])}catch(e){v=null}
+    if(rect&&onDrill){const {offsetX:x,offsetY:y}=p;
+      if(x>=rect.x&&x<=rect.x+rect.width&&y>=rect.y&&y<=rect.y+rect.height+28){
+        let v=null;try{v=c.convertFromPixel({xAxisIndex:0},x)}catch(e){v=null}
         const i=Math.round(Array.isArray(v)?v[0]:v);
         if(Number.isFinite(i)&&i>=0&&i<keys.length){onDrill(keys[i]);return}}}
-    if(onBack)onBack()};zr.__kgDrillHandler=handler;zr.on('click',handler)}
+    if(onBack&&!p.target)onBack()};zr.__kgDrillHandler=handler;zr.on('click',handler)}
 
 /* ---- scaffolding ---- */
 function shell(title,sub,content,actions=''){disposeCharts();app.innerHTML=`<section class="page-head"><div><h1>${esc(title)}</h1><p class="sub">${esc(sub)}</p></div><div class="page-actions">${actions}</div></section>${content}`}
@@ -168,231 +175,61 @@ function statusChip(item){if(item.status==='scanned')return '<span class="chip g
 function bindDocRows(){document.querySelectorAll('[data-doc]').forEach(x=>x.onclick=()=>goDoc(x.dataset.doc))}
 
 /* ---- views ---- */
+function dashboardTabs(active){
+  return `<nav class="kg-view-tabs" aria-label="看板视图">
+    <a href="#/overview" ${active==='overview'?'aria-current="page"':''}>总览</a>
+    <a href="#/increments" ${active==='increments'?'aria-current="page"':''}>增量分析</a>
+  </nav>`;
+}
+
+function dashboardMonth(){
+  const parts=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit'}).formatToParts(new Date());
+  return `${parts.find(p=>p.type==='year').value}-${parts.find(p=>p.type==='month').value}`;
+}
+
+const dateLabel=(key,level)=>level==='year'?`${key} 年`:level==='month'?`${Number(key.slice(5))} 月`:`${Number(key.slice(8))} 日`;
+
 async function overview(){
   const controller=navAbort;
-  /* index.html 里的首屏预取只兑现一次；之后回到本页走正常请求。 */
-  let d=null;if(window.__boot){d=await window.__boot;window.__boot=null}
+  let d=null;
+  if(window.__boot){d=await window.__boot;window.__boot=null}
   if(!d)d=await api('/api/v1/dashboard/overview');
-  /* head 里的预取早于 AbortController 创建，无法真正 cancel；至少
-     不允许它在用户已切到别页后回来覆盖当前 DOM。 */
   ensureCurrentNav(controller);
-  const org=d.org_context||{};
-  shell('知识库总览','公司知识库全景：规模、增量与文档质量。月份按钉钉 createTime（Asia/Shanghai）归属。',`
-  ${org.note?`<div class="banner">${esc(org.note)}</div>`:''}
-  <div class="grid metrics">
-    <div id="go-ws-card" style="cursor:pointer" title="点击进入知识库管理">${statCard('知识库数量',d.metrics.workspace_count,'服务身份已加入并登记 · 点击查看清单')}</div>
-    ${statCard('文件总量（去重）',nf(d.metrics.total_files),'主基线 + 实时增量')}
-    ${statCard('本月文件增量',nf(d.metrics.month_increment),'按 createTime 归属当月')}
-    ${statCard('本月文档平均分',d.metrics.month_average_score??'—',d.metrics.month_average_score==null?'本月暂无评审':`历史均值 ${d.metrics.average_ai_score??'—'}`)}
-  </div>
-  <section class="card section-gap"><div class="card-head"><h2 id="trendTitle">月度新增趋势（近 14 个月）</h2><span class="hint" id="trendHint">点击柱状图下钻到当月每日 · 点击空白处返回</span></div><div id="trendChart" class="chart"></div><div class="legend-note"><span><span class="dot" style="background:${COLOR.routine}"></span>日常新增</span><span><span class="dot" style="background:${COLOR.bulk}"></span>批量导入（系统迁移/同步，同样计入总量）</span><button class="secondary" id="go-increments" style="margin-left:auto">查看完整报表</button></div></section>
-  <section class="card section-gap"><div class="card-head"><h2>各年增量总数</h2><span class="hint">点击年份进入数据看板查看月度明细</span></div>
-    <div class="table-wrap"><table class="data-table"><thead><tr><th>年份</th><th class="num">全量新增</th><th class="num">日常新增</th><th class="num">批量导入</th></tr></thead><tbody>
-    ${Object.keys(d.yearly||{}).sort().reverse().map(y=>`<tr class="rowlink" data-goyear="${esc(y)}"><td><b>${esc(y)} 年</b> <small style="color:#9ca3af">›</small></td><td class="num"><b>${nf(d.yearly[y].total)}</b></td><td class="num">${nf(d.yearly[y].routine)}</td><td class="num">${d.yearly[y].bulk_import?nf(d.yearly[y].bulk_import):'—'}</td></tr>`).join('')}
-    </tbody></table></div></section>`);
-  state.ovMonthly=d.monthly;state.ovDay='';
-  renderOverviewTrend();
-  document.querySelector('#go-ws-card').onclick=()=>navigate('workspaces');
-  document.querySelector('#go-increments').onclick=()=>navigate('increments');
-  document.querySelectorAll('[data-goyear]').forEach(r=>r.onclick=()=>{state.incPreset={year:r.dataset.goyear,month:'',orgDept:'',orgGroup:'',orgPerson:null};navigate('increments')})}
-
-async function renderOverviewTrend(){const title=document.querySelector('#trendTitle'),hint=document.querySelector('#trendHint');if(!title)return;
-  if(!state.ovDay){
-    title.textContent='月度新增趋势（近 14 个月）';hint.textContent='点击柱状图下钻到当月每日 · 点击空白处返回';
-    const rows=state.ovMonthly||[];
-    renderChart('trendChart',stackedOption(rows));
-    bindChartDrill('trendChart',{keys:rows.map(r=>r.month),labels:rows.map(r=>r.month),
-      onDrill:m=>{state.ovDay=m;renderOverviewTrend()},onBack:null});
-    return}
-  try{
-    const period=state.ovDay;
-    const tree=await regionFetch('overview-trend','/api/v1/metrics/increments/tree?'+new URLSearchParams({month:period}));
-    if(!tree||period!==state.ovDay)return;
-    if(!document.querySelector('#trendTitle'))return;
-    const rows=tree.rows.slice().sort((a,b)=>a.key<b.key?-1:1).map(r=>({month:r.key.slice(8)+'日',total:r.total,bulk_import:r.bulk,routine:r.routine}));
-    title.textContent=`${state.ovDay} 每日新增`;hint.textContent='点击空白处返回月度视图';
-    renderChart('trendChart',stackedOption(rows,{zoom:rows.length>18}));
-    bindChartDrill('trendChart',{keys:rows.map(r=>r.month),labels:rows.map(r=>r.month),
-      onDrill:null,onBack:()=>{state.ovDay='';renderOverviewTrend()}});
-  }catch(e){toast(e.message);state.ovDay='';renderOverviewTrend()}}
-
-async function increments(){
-  const controller=navAbort;
-  const st=state.inc=state.inc||{year:'',month:'',scope:'',fDept:'',fGroup:'',fPerson:'',orgDept:'',orgGroup:'',orgPerson:null,orgQ:'',excl:true};
-  if(state.incPreset){Object.assign(st,state.incPreset);state.incPreset=null}
-  const [d,meta]=await Promise.all([
-    api('/api/v1/metrics/monthly-increments'),
-    optional(api('/api/v1/metrics/uploaders/months'))]);
-  st.latestYear=meta&&meta.months&&meta.months.length?meta.months[meta.months.length-1].month.slice(0,4):String(new Date().getFullYear());
-  const sum=k=>d.rows.reduce((a,r)=>a+r[k],0);
-  ensureCurrentNav(controller);
-  shell('数据看板',d.metric_note,`
-  <div class="grid metrics">
-    ${statCard('全量新增',nf(sum('total')),'全部观测月份合计')}
-    ${statCard('其中批量导入',nf(sum('bulk_import')),d.bulk_day_rule)}
-    ${statCard('其中日常新增',nf(sum('routine')),'全量 − 批量导入')}
-    ${statCard('文件总保有量',nf(d.total_files),meta?`${meta.workspace_count} 库 · ${meta.uploader_count} 位上传人`:'主基线 + 实时增量')}
-  </div>
-  <section class="card section-gap" id="treeCard"><div class="empty loading">正在加载增量构成…</div></section>
-  <section class="section-gap"><div class="grid two-cols">
-    <section class="card" id="orgCard"><div class="empty loading">正在加载部门分布…</div></section>
-    <section class="card person-panel" id="personPanel"><h2>分布明细</h2><div class="empty">点击左侧部门、业务组或成员，查看对应的上传分布。</div></section>
-  </div></section>`,
-  `<button class="secondary" id="csvBtn">导出 CSV</button>`);
-  document.querySelector('#csvBtn').onclick=()=>{const t=st._tree;if(!t)return;const lvlName={year:'年份',month:'月份',day:'日期'}[t.level];
-    const lines=[`${lvlName},全量新增,批量导入,日常新增,平均AI评分,已评分文档`].concat(t.rows.map(r=>`${esc(r.key)},${r.total},${r.bulk},${r.routine},${r.average_ai_score??''},${r.scored_documents||0}`));
-    const blob=new Blob(['﻿'+lines.join('\n')],{type:'text/csv;charset=utf-8'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=`知识库增量构成-${st.scope==='rd_system'?'研发体系七部门-':''}${t.level==='year'?'按年':t.level==='month'?(st.year||st.month.slice(0,4)):st.month}.csv`;a.click();URL.revokeObjectURL(a.href)};
-  await Promise.all([renderTreeSection(),renderOrgSection()])}
-
-function refreshIncSections(){return Promise.all([renderTreeSection(),renderOrgSection()])}
-
-async function renderTreeSection(){const st=state.inc,card=document.querySelector('#treeCard');if(!card)return;
-  const treeParams=new URLSearchParams({year:st.month?'':st.year,month:st.month,scope:st.scope||'',department:st.fDept,biz_group:st.fGroup,person:st.fPerson});
-  const tree=await regionFetch('increments-tree','/api/v1/metrics/increments/tree?'+treeParams);if(!tree)return false;st._tree=tree;
-  if(document.querySelector('#treeCard')!==card)return;
-  const lvl=tree.level,lvlName={year:'年份',month:'月份',day:'日期'}[lvl];
-  const crumbs=`<div class="crumbs"><button class="crumb ${lvl==='year'?'current':''}" data-tcrumb="root">全部年份</button>${(st.year||st.month)?`<span class="sep">›</span><button class="crumb ${lvl==='month'?'current':''}" data-tcrumb="year">${(st.month?st.month.slice(0,4):st.year)} 年</button>`:''}${st.month?`<span class="sep">›</span><button class="crumb current" data-tcrumb="month">${st.month.slice(5)} 月</button>`:''}</div>`;
-  const treeRows=tree.rows.map(r=>{const label=lvl==='year'?r.key+' 年':lvl==='month'?r.key.slice(5)+' 月':r.key.slice(8)+' 日';
-    return `<tr class="${lvl!=='day'?'rowlink':''}" ${lvl!=='day'?`data-tdrill="${esc(r.key)}"`:''}><td><b>${esc(label)}</b>${lvl!=='day'?' <small style="color:#9ca3af">›</small>':''}</td><td class="num"><b>${nf(r.total)}</b></td><td class="num">${r.bulk?nf(r.bulk):'—'}</td><td class="num">${nf(r.routine)}</td><td class="num">${r.average_ai_score!=null?`<span class="score ${scoreClass(r.average_ai_score)}">${esc(r.average_ai_score)}</span>`:'<span class="hint">—</span>'}</td><td class="num">${r.scored_documents?nf(r.scored_documents):'—'}</td></tr>`}).join('')||'<tr><td colspan="6"><div class="empty">该范围内无数据</div></td></tr>';
-  const sorted=tree.rows.slice().sort((a,b)=>a.key<b.key?-1:1);
-  const chartRows=sorted.map(r=>({month:lvl==='year'?r.key+'年':lvl==='month'?r.key.slice(5)+'月':r.key.slice(8)+'日',total:r.total,bulk_import:r.bulk,routine:r.routine,average_ai_score:r.average_ai_score,scored_documents:r.scored_documents}));
-  card.innerHTML=`<div class="card-head"><h2>增量构成</h2><span class="hint">点击柱状图或表格行下钻：年 → 月 → 日 · 点击图表空白处回退</span></div>
-    <div class="controls" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">${crumbs}<span style="flex:1"></span>
-      <button class="${st.scope==='rd_system'?'primary':'secondary'}" id="rd-scope" aria-pressed="${st.scope==='rd_system'}">${st.scope==='rd_system'?'✓ 仅统计研发体系七部门':'统计研发体系七部门'}</button>
-      <input class="input" id="tf-dept" list="dl-dept" placeholder="部门" value="${esc(st.fDept)}" style="width:130px">
-      <input class="input" id="tf-group" list="dl-group" placeholder="业务组" value="${esc(st.fGroup)}" style="width:115px">
-      <input class="input" id="tf-person" list="dl-person" placeholder="成员" value="${esc(st.fPerson)}" style="width:105px">
-      <datalist id="dl-dept"></datalist><datalist id="dl-group"></datalist><datalist id="dl-person"></datalist>
-      <button class="primary" id="tf-go">筛选</button>${(st.fDept||st.fGroup||st.fPerson)?'<button class="secondary" id="tf-clear">清除</button>':''}
+  const metric=d.metrics,rd=d.rd_progress,current=dashboardMonth();
+  const goalsReady=rd?.rate!=null,goal=rd?.target??500;
+  const pct=goalsReady?Math.max(0,Math.min(100,rd.rate/goal*100)):0;
+  const annual=Object.entries(d.yearly||{}).sort(([left],[right])=>right.localeCompare(left));
+  shell('知识库看板','查看知识库规模、文件新增和研发年度目标。',`
+    <div class="kg-kpi-row kg-overview-kpis">
+      <article class="card kg-kpi"><div class="kg-kpi-label">文件存量</div><div class="kg-kpi-number">${nf(metric.total_files)} <small>份</small></div><a class="kg-inline-link" href="#/workspaces">${nf(metric.workspace_count)} 个已登记知识库 ›</a></article>
+      <article class="card kg-kpi"><div class="kg-kpi-label">本月新增</div><div class="kg-kpi-number">${nf(metric.month_increment)} <small>份</small></div><span class="kg-kpi-note">${esc(current)} · 按文档创建时间</span></article>
+      <article class="card kg-kpi kg-goal">
+        <div class="kg-goal-top"><span>研发年度目标</span><span class="kg-goal-target">目标 ${nf(goal)}%</span></div>
+        <div class="kg-kpi-number ${goalsReady?'':'kg-kpi-empty'}">${goalsReady?`${nf(rd.rate)}<small>%</small>`:'待补齐基数'}</div>
+        <div class="kg-progress" role="progressbar" aria-label="研发年度目标进度" aria-valuemin="0" aria-valuemax="100"${goalsReady?` aria-valuenow="${Math.round(pct)}"`:''}><span style="width:${pct}%"></span></div>
+        <div class="kg-goal-note">${goalsReady?`${nf(rd.current)} 份本年新增 ÷ ${nf(rd.baseline)} 份上年新增`:'研发七部门所属库 · 排除个人库'}</div>
+      </article>
     </div>
-    <p class="hint" style="margin:0 0 8px">当前统计范围：${esc(tree.scope_label)}${tree.filter_label?` · 筛选：${esc(tree.filter_label)}`:''} · 平均分按该入库周期内每份文档的最新评审计算，未评审文档不计入</p>
-    <div id="incChart" class="chart"></div>
-    <div class="table-wrap" style="margin-top:8px"><table class="data-table"><thead><tr><th>${lvlName}</th><th class="num">全量新增</th><th class="num">批量导入</th><th class="num">日常新增</th><th class="num">平均 AI 评分</th><th class="num">已评分文档</th></tr></thead><tbody>${treeRows}</tbody></table></div>`;
-  renderChart('incChart',stackedOption(chartRows,{zoom:chartRows.length>18}));
-  bindChartDrill('incChart',{keys:sorted.map(r=>r.key),labels:chartRows.map(r=>r.month),
-    onDrill:lvl==='day'?null:k=>{if(lvl==='year'){st.year=k;st.month=''}else{st.month=k}refreshIncSections()},
-    onBack:lvl==='year'?null:()=>{if(lvl==='day'){st.year=st.month.slice(0,4);st.month=''}else{st.year='';st.month=''}refreshIncSections()}});
-  card.querySelectorAll('[data-tdrill]').forEach(r=>r.onclick=()=>{const k=r.dataset.tdrill;if(lvl==='year'){st.year=k;st.month=''}else if(lvl==='month'){st.month=k}refreshIncSections()});
-  card.querySelectorAll('[data-tcrumb]').forEach(b=>b.onclick=()=>{const c=b.dataset.tcrumb;if(c==='root'){st.year='';st.month=''}else if(c==='year'){if(st.month)st.year=st.month.slice(0,4);st.month=''}refreshIncSections()});
-  card.querySelector('#rd-scope').onclick=async()=>{const previous=st.scope;st.scope=previous==='rd_system'?'':'rd_system';
-    try{if(await renderTreeSection()===false)st.scope=previous}catch(e){st.scope=previous;toast(e.message)}};
-  card.querySelector('#tf-go').onclick=()=>{st.fDept=card.querySelector('#tf-dept').value.trim();st.fGroup=card.querySelector('#tf-group').value.trim();st.fPerson=card.querySelector('#tf-person').value.trim();renderTreeSection()};
-  card.querySelectorAll('#tf-dept,#tf-group,#tf-person').forEach(i=>{
-    i.onkeydown=e=>{if(e.key==='Enter')card.querySelector('#tf-go').click()};
-    i.oninput=()=>fillIncDatalists()});
-  fillIncDatalists();
-  const tfc=card.querySelector('#tf-clear');if(tfc)tfc.onclick=()=>{st.fDept='';st.fGroup='';st.fPerson='';renderTreeSection()}}
-
-/* 筛选下拉选项：部门/业务组/成员来自 /metrics/org 的嵌套结果，业务组、成员
-   随已输入的上级联动收窄。datalist = 原生"下拉+可搜索"。 */
-function fillIncDatalists(){const st=state.inc,org=st&&st._org;if(!org)return;
-  const dd=document.querySelector('#dl-dept');if(!dd)return;
-  const deptVal=(document.querySelector('#tf-dept')||{value:''}).value.trim();
-  const groupVal=(document.querySelector('#tf-group')||{value:''}).value.trim();
-  const groups=[],people=[];
-  org.filter(x=>!deptVal||(x.department_name||'').includes(deptVal)).forEach(x=>(x.groups||[]).forEach(g=>{
-    if(g.biz_group_name)groups.push(g.biz_group_name);
-    if(!groupVal||(g.biz_group_name||'').includes(groupVal))(g.people||[]).forEach(pp=>{if(pp.name)people.push(pp.name)})}));
-  const fill=(sel,arr)=>{const el=document.querySelector(sel);if(el)el.innerHTML=[...new Set(arr)].slice(0,400).map(v=>`<option value="${esc(v)}">`).join('')};
-  fill('#dl-dept',org.map(x=>x.department_name).filter(Boolean));fill('#dl-group',groups);fill('#dl-person',people)}
-
-async function renderOrgSection(){const st=state.inc,card=document.querySelector('#orgCard');if(!card)return;
-  const orgYear=st.month?'':(st.year||st.latestYear);
-  const org=await regionFetch('increments-org','/api/v1/metrics/org?'+new URLSearchParams({year:orgYear,month:st.month||''}));
-  if(!org||document.querySelector('#orgCard')!==card)return;
-  st._org=org.items||[];fillIncDatalists();
-  const periodLabel=st.month||((st.year||st.latestYear)+' 全年');
-  const orgLevel=st.orgDept?(st.orgGroup?'person':'group'):'dept';
-  const visibleOrg=(org.items||[]).filter(x=>!st.excl||!['系统/机器人','未映射'].includes(x.department_name));
-  let orgRows=visibleOrg,currentDept=null,currentGroup=null;
-  if(st.orgDept){currentDept=(org.items||[]).find(x=>x.department_name===st.orgDept);
-    if(currentDept){orgRows=currentDept.groups;if(st.orgGroup){currentGroup=currentDept.groups.find(g=>g.biz_group_name===st.orgGroup);if(currentGroup)orgRows=currentGroup.people}}}
-  if(st.orgQ){const q=st.orgQ;orgRows=orgRows.filter(x=>((x.department_name||x.biz_group_name||x.name||'')+'').includes(q))}
-  const orgCrumbs=`<div class="crumbs"><button class="crumb ${orgLevel==='dept'?'current':''}" data-ocrumb="root">全部部门</button>${st.orgDept?`<span class="sep">›</span><button class="crumb ${orgLevel==='group'?'current':''}" data-ocrumb="dept">${esc(st.orgDept)}</button>`:''}${st.orgGroup?`<span class="sep">›</span><button class="crumb current" data-ocrumb="group">${esc(st.orgGroup)}</button>`:''}</div>`;
-  const orgTable=orgLevel==='dept'
-    ?`<table class="data-table"><thead><tr><th>部门</th><th class="num">保有量</th><th class="num">${periodLabel}增量</th><th class="num hide-sm">上传人数</th></tr></thead><tbody>${orgRows.map(x=>`<tr class="rowlink" data-odept="${esc(x.department_name)}"><td><b>${esc(x.department_name)}</b>${x.is_robot?'<span class="row-tag">系统</span>':''}</td><td class="num">${nf(x.stock)}</td><td class="num ${x.delta?'delta-pos':'delta-zero'}">${x.delta?'+'+nf(x.delta):'0'}</td><td class="num hide-sm">${x.uploaders}</td></tr>`).join('')||'<tr><td colspan="4"><div class="empty">无匹配</div></td></tr>'}</tbody></table>`
-    :orgLevel==='group'
-    ?`<table class="data-table"><thead><tr><th>业务组</th><th class="num">保有量</th><th class="num">${periodLabel}增量</th><th class="num hide-sm">上传人数</th></tr></thead><tbody>${orgRows.map(g=>`<tr class="rowlink" data-ogroup="${esc(g.biz_group_name)}"><td><b>${esc(g.biz_group_name)}</b></td><td class="num">${nf(g.stock)}</td><td class="num ${g.delta?'delta-pos':'delta-zero'}">${g.delta?'+'+nf(g.delta):'0'}</td><td class="num hide-sm">${g.uploaders}</td></tr>`).join('')||'<tr><td colspan="4"><div class="empty">无匹配</div></td></tr>'}</tbody></table>`
-    :`<table class="data-table"><thead><tr><th>成员</th><th class="num">保有量</th><th class="num">${periodLabel}增量</th></tr></thead><tbody>${orgRows.map(pp=>`<tr class="rowlink" data-operson="${esc(pp.user_id)}"><td><b>${esc(pp.name)}</b>${pp.matched?'':'<span class="row-tag">未映射</span>'}</td><td class="num">${nf(pp.stock)}</td><td class="num ${pp.delta?'delta-pos':'delta-zero'}">${pp.delta?'+'+nf(pp.delta):'0'}</td></tr>`).join('')||'<tr><td colspan="3"><div class="empty">无匹配</div></td></tr>'}</tbody></table>`;
-  card.innerHTML=`${org.organization_fallbacks?.length?`<p class="hint">组织归属含 ${org.organization_fallbacks.length} 个回退月份，使用 bi_center 返回的可用快照。</p>`:''}<div class="card-head">${orgCrumbs}<span style="flex:1"></span>
-      <input class="input" id="org-q" placeholder="搜索${orgLevel==='dept'?'部门':orgLevel==='group'?'业务组':'成员'}" value="${esc(st.orgQ)}" style="width:140px">
-      <label class="chip" style="cursor:pointer;margin-left:6px"><input type="checkbox" id="org-excl" ${st.excl?'checked':''} style="margin-right:4px">排除系统/未映射</label></div>
-      <p class="hint" style="margin:4px 0 8px">${periodLabel}口径 · 点击行下钻：部门 → 业务组 → 成员</p>
-      <div class="table-wrap" style="max-height:430px;overflow-y:auto">${orgTable}</div>`;
-  card.querySelector('#org-q').onkeydown=e=>{if(e.key==='Enter'){st.orgQ=e.target.value.trim();renderOrgSection()}};
-  card.querySelector('#org-excl').onchange=e=>{st.excl=e.target.checked;renderOrgSection()};
-  card.querySelectorAll('[data-ocrumb]').forEach(b=>b.onclick=()=>{const c=b.dataset.ocrumb;if(c==='root'){st.orgDept='';st.orgGroup=''}else if(c==='dept'){st.orgGroup=''}st.orgPerson=null;st.orgQ='';renderOrgSection()});
-  card.querySelectorAll('[data-odept]').forEach(r=>r.onclick=()=>{st.orgDept=r.dataset.odept;st.orgGroup='';st.orgPerson=null;st.orgQ='';renderOrgSection();loadOrgEntity('department',st.orgDept,orgYear,st.month)});
-  card.querySelectorAll('[data-ogroup]').forEach(r=>r.onclick=()=>{st.orgGroup=r.dataset.ogroup;st.orgPerson=null;st.orgQ='';renderOrgSection();loadOrgEntity('biz_group',st.orgGroup,orgYear,st.month)});
-  card.querySelectorAll('[data-operson]').forEach(r=>r.onclick=()=>{st.orgPerson=r.dataset.operson;loadPerson(st.orgPerson,orgYear,st.month)})}
-
-async function loadOrgEntity(kind,name,year,month){const panel=document.querySelector('#personPanel');if(!panel||!name)return;
-  const params=new URLSearchParams({year:month?'':year,month:month||''});params.set(kind,name);
-  const tree=await regionFetch('person-panel','/api/v1/metrics/increments/tree?'+params,()=>loadOrgEntity(kind,name,year,month));
-  if(document.querySelector('#personPanel')!==panel)return;
-  if(!tree)return;
-  const label=month||(year+' 全年');const unit=tree.level==='day'?'日':'月';
-  const series=tree.rows.slice().sort((a,b)=>a.key<b.key?-1:1).map(r=>({k:tree.level==='day'?r.key.slice(8)+'日':r.key.slice(5)+'月',v:r.total,b:r.bulk}));
-  const total=tree.rows.reduce((a,r)=>a+r.total,0),bulk=tree.rows.reduce((a,r)=>a+r.bulk,0);
-  panel.innerHTML=`<div class="card-head" style="margin-bottom:6px"><h2 style="margin:0">${esc(name)}</h2><span class="chip blue">${kind==='department'?'部门':'业务组'}</span></div>
-  <p class="hint">${esc(label)}上传 <b>${nf(total)}</b> 篇 · 其中批量 ${nf(bulk)} · 日常 ${nf(total-bulk)}${tree.filter_label?` · ${esc(tree.filter_label)}`:''}</p>
-  <div id="entityChart" class="chart" style="height:190px"></div>
-  <p class="hint" style="margin-top:8px">按${unit}分布；点左侧成员行可看个人明细。</p>`;
-  renderChart('entityChart',{tooltip:{trigger:'axis'},grid:{left:6,right:6,top:10,bottom:4,containLabel:true},
-    xAxis:{type:'category',data:series.map(x=>x.k),axisTick:{show:false},axisLabel:{color:'#6b7280',fontSize:10,interval:series.length>15?'auto':0}},
-    yAxis:{type:'value',splitLine:{lineStyle:{color:'#f3f4f6'}},axisLabel:{color:'#6b7280',fontSize:10}},
-    series:[{type:'bar',stack:'t',barMaxWidth:16,data:series.map(x=>x.v-x.b),itemStyle:{color:'#2563eb'}},{type:'bar',stack:'t',barMaxWidth:16,data:series.map(x=>x.b),itemStyle:{color:'#f59e0b',borderRadius:[3,3,0,0]}}]})}
-
-async function loadPerson(personId,year,month){const panel=document.querySelector('#personPanel');if(!panel||!personId)return;
-  const d=await regionFetch('person-panel','/api/v1/metrics/uploaders/'+encodeURIComponent(personId)+'/breakdown?'+new URLSearchParams({year:month?'':year,month:month||''}),()=>loadPerson(personId,year,month));
-  if(!d||document.querySelector('#personPanel')!==panel)return;
-  const label=month||(year+' 全年');
-  const series=month?d.days.map(x=>({k:x.day.slice(8)+'日',v:x.count})):d.months.filter(m=>m.month.startsWith(year)).map(x=>({k:x.month.slice(5)+'月',v:x.count}));
-  panel.innerHTML=`<div class="card-head" style="margin-bottom:6px"><h2 style="margin:0">${esc(d.name||d.user_id)}</h2><span class="chip ${d.matched?'blue':'amber'}">${esc(d.department_name)}${d.biz_group_name&&d.biz_group_name!==d.department_name?' · '+d.biz_group_name:''}</span></div>
-  <p class="hint">${esc(label)}上传 <b>${nf(d.period_total)}</b> 篇 · 历史累计 ${nf(d.all_total)} 篇</p>
-  <div id="personChart" class="chart" style="height:190px"></div>
-  <p class="hint" style="margin-top:8px">知识库分布（${esc(label)}）：</p>
-  <div>${d.workspaces.map(w=>`<span class="ws-chip">${esc(w.name)} <b>${nf(w.files)}</b></span>`).join('')||'<span class="hint">该期间无上传</span>'}</div>`;
-  renderChart('personChart',{tooltip:{trigger:'axis'},grid:{left:6,right:6,top:10,bottom:4,containLabel:true},
-    xAxis:{type:'category',data:series.map(x=>x.k),axisTick:{show:false},axisLabel:{color:'#6b7280',fontSize:10,interval:series.length>15?'auto':0}},
-    yAxis:{type:'value',splitLine:{lineStyle:{color:'#f3f4f6'}},axisLabel:{color:'#6b7280',fontSize:10}},
-    series:[{type:'bar',barMaxWidth:16,data:series.map(x=>x.v),itemStyle:{color:'#2563eb',borderRadius:[3,3,0,0]}}]})}
-
-/* ---- unified document list (baseline snapshot + live increments) ---- */
-function fileTable(d){if(!d.items.length)return '<div class="empty">未找到匹配文档。</div>';
-  return `<div class="table-wrap"><table class="data-table"><thead><tr><th>文档名称 / 节点</th><th>知识库</th><th>上传人 / 部门</th><th class="num">AI评审</th><th>入库时间</th><th></th></tr></thead><tbody>${d.items.map(f=>{
-    const ws=state.coverageNames[f.workspace_id]||f.workspace_id;
-    return `<tr ${f.has_detail?`class="rowlink" data-doc="${esc(f.node_id)}"`:''}><td><b>${esc(f.name)}</b><br><small>${esc(f.node_id)}</small></td><td><small>${esc(ws)}</small></td><td>${fmt(f.uploader_name)}${f.department_name?`<br><small>${esc(f.department_name)}</small>`:''}</td><td class="num">${f.ai_score!=null?`<span class="score ${scoreClass(f.ai_score)}">${esc(f.ai_score)}</span>`:'<span class="hint">未评审</span>'}${f.verdict?`<br><span class="badge ${esc(f.verdict)}">${esc(verdictText(f.verdict))}</span>`:''}</td><td>${fmt((f.created_at||'').slice(0,10))}</td><td>${f.url?`<a class="link-btn" href="${safeLink(f.url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">打开 ↗</a>`:''}${f.has_detail?' <small style="color:#9ca3af">›</small>':''}</td></tr>`}).join('')}</tbody></table></div>
-  <div class="controls section-gap"><span class="hint">共 ${nf(d.total)} 个 · 第 ${Math.floor(d.offset/d.limit)+1} / ${Math.max(1,Math.ceil(d.total/d.limit))} 页</span><button class="secondary" id="bl-prev" ${d.offset<=0?'disabled':''}>上一页</button><button class="secondary" id="bl-next" ${d.offset+d.limit>=d.total?'disabled':''}>下一页</button></div>`}
-function renderFilesBox(d){const box=document.querySelector('#bl-results');if(!box)return;box.innerHTML=fileTable(d);
-  const t=document.querySelector('#fl-total');if(t)t.textContent=nf(d.total);
-  bindDocRows();
-  const p=state.bl,prev=document.querySelector('#bl-prev'),next=document.querySelector('#bl-next');
-  if(prev)prev.onclick=()=>{p.offset=Math.max(0,p.offset-50);blSearch()};
-  if(next)next.onclick=()=>{p.offset+=50;blSearch()}}
-async function blSearch(){const p=state.bl;const qs=new URLSearchParams({query:p.query||'',workspace_id:p.ws||'',folder:p.folder||'',department:p.dept||'',uploader:p.up||'',month:p.month||'',offset:p.offset,limit:50});
-  const d=await regionFetch('file-results','/api/v1/files?'+qs);if(!d)return;state._filesLast=d;renderFilesBox(d)}
-
-async function documents(){
-  const controller=navAbort;
-  state.bl={query:'',ws:'',dept:'',up:'',month:'',offset:0};
-  ensureCurrentNav(controller);
-  shell('文档列表','按当前镜像的分类和日期浏览，重叠节点展示镜像记录；统计报表按基线归属加增量计算。未生成评审实例的文档显示“未评审”。',`
-  <section class="card"><div class="card-head"><h2>全部文档（<span id="fl-total">…</span>）</h2><div class="controls" style="flex-wrap:wrap;gap:8px">
-    <select class="input" id="bl-ws"><option value="">全部知识库</option></select>
-    <select class="input" id="fl-dept" title="知识库归属部门"><option value="">全部部门</option></select>
-    <input class="input" type="month" id="bl-month" title="文档入库月份">
-    <input class="input" id="fl-up" placeholder="上传人" style="width:100px">
-    <input class="input" id="bl-q" placeholder="按文件名搜索">
-    <button class="secondary" id="bl-btn">查询</button></div></div>
-  <div id="bl-results"><div class="empty">正在加载最新文档…</div></div></section>`);
-  const applyFilters=()=>{state.bl.query=document.querySelector('#bl-q').value;state.bl.ws=document.querySelector('#bl-ws').value;state.bl.dept=document.querySelector('#fl-dept').value;state.bl.month=document.querySelector('#bl-month').value;state.bl.up=document.querySelector('#fl-up').value.trim();state.bl.offset=0;blSearch()};
-  document.querySelector('#bl-btn').onclick=applyFilters;
-  document.querySelectorAll('#bl-q,#fl-up').forEach(i=>i.onkeydown=e=>{if(e.key==='Enter')applyFilters()});
-  document.querySelectorAll('#bl-ws,#fl-dept,#bl-month').forEach(s=>s.onchange=applyFilters);
-  blSearch().catch(e=>{if(aborted(e))return;const box=document.querySelector('#bl-results');if(box)box.innerHTML=`<div class="empty">${esc(e.message)}</div>`});
-  loadWorkspaceOptions('#bl-ws');
-  loadDeptOptions('#fl-dept')}
+    <div class="kg-overview-grid">
+      <section class="card kg-panel"><div class="kg-panel-heading"><div><h2>月度新增趋势</h2><p>近 ${nf(d.monthly?.length||0)} 个有数据的月份</p></div><button class="secondary kg-quiet" id="go-increments">查看增量明细 ›</button></div>
+        ${d.monthly?.length?'<div id="trendChart" class="chart kg-main-chart" aria-label="日常新增和批量导入趋势"></div>':'<p class="kg-empty">暂无月度新增数据</p>'}
+      </section>
+      <section class="card kg-panel kg-year-panel"><div class="kg-panel-heading"><div><h2>年度新增</h2><p>日常新增与批量导入</p></div></div>
+        ${annual.length?`<ul class="kg-year-list">${annual.map(([year,row])=>{
+          const routineShare=row.total?Math.round(row.routine*100/row.total):0;
+          return `<li><button class="kg-year-button" data-goyear="${esc(year)}"><span><b>${esc(year)} 年</b><small>日常 ${nf(row.routine)} · 批量 ${nf(row.bulk_import)}</small></span><span><strong>${nf(row.total)}</strong><span class="kg-chevron" aria-hidden="true">›</span></span></button><div class="kg-year-bar" aria-hidden="true"><span style="width:${routineShare}%"></span></div></li>`;
+        }).join('')}</ul>`:'<p class="kg-empty">暂无年度数据</p>'}
+      </section>
+    </div>
+    ${d.org_context?.note?`<details class="kg-data-note"><summary>统计范围与口径</summary><p>${esc(d.org_context.note)}</p></details>`:''}
+  `,dashboardTabs('overview'));
+  document.querySelector('#go-increments').onclick=()=>goToAnalysis(current.slice(0,4));
+  document.querySelectorAll('[data-goyear]').forEach(button=>button.onclick=()=>goToAnalysis(button.dataset.goyear));
+  if(d.monthly?.length){
+    renderChart('trendChart',lineOption(d.monthly.map(row=>({label:row.month,total:row.routine+row.bulk_import})),'trend'));
+    bindChartDrill('trendChart',{keys:d.monthly.map(r=>r.month),labels:d.monthly.map(r=>r.month),onDrill:month=>goToAnalysis('',month)});
+  }
+}
 
 /* 只要 id→名称。原先调 /metrics/coverage，那个接口会为每个知识库构造完整
    明细（状态、部门、基线与实时计数），下拉框一个字段都用不上。 */
@@ -402,15 +239,16 @@ async function loadWorkspaceNames(){
   return state.coverageNames}
 async function loadWorkspaceOptions(sel){try{
   await loadWorkspaceNames();
-  const el=document.querySelector(sel);if(!el)return;const cur=el.value;
+  const el=document.querySelector(sel);if(!el)return;const cur=el.value,current=el.selectedOptions[0];
   el.innerHTML='<option value="">全部知识库</option>'+Object.entries(state.coverageNames).map(([k,v])=>`<option value="${esc(k)}">${esc(v)}</option>`).join('');
+  if(cur&&current&&!Array.from(el.options).some(option=>option.value===cur))el.append(current);
   el.value=cur;
-  if(state._filesLast&&document.querySelector('#bl-results table'))renderFilesBox(state._filesLast)
 }catch(e){}}
 async function loadDeptOptions(sel){try{
   state.deptOptions=state.deptOptions||(await api('/api/v1/filters/departments')).items;
-  const el=document.querySelector(sel);if(!el)return;const cur=el.value;
+  const el=document.querySelector(sel);if(!el)return;const cur=el.value,current=el.selectedOptions[0];
   el.innerHTML='<option value="">全部部门</option>'+state.deptOptions.map(x=>`<option value="${esc(x.name)}">${esc(x.name)}（${x.count} 库）</option>`).join('');
+  if(cur&&current&&!Array.from(el.options).some(option=>option.value===cur))el.append(current);
   el.value=cur
 }catch(e){}}
 
@@ -517,38 +355,35 @@ function renderFolderPanel(){const st=state.fold,card=document.querySelector('#f
     fd.breadcrumb.map((b,i)=>`<span class="sep">›</span><button class="crumb ${i===fd.breadcrumb.length-1?'current':''}" data-fcrumb="${esc(b.node_id)}">${esc(b.name)}</button>`).join('')+'</div>';
   const rows=fd.items.map(f=>`<tr class="rowlink" data-fdrill="${esc(f.node_id)}"><td><b>${esc(f.name)}</b>${f.subfolders?` <small style="color:#9ca3af">${f.subfolders} 个子目录 ›</small>`:''}<br><small>${esc(f.node_id)}</small></td><td class="num"><b>${nf(f.total_files)}</b></td><td class="num">${f.direct_files?nf(f.direct_files):'—'}</td><td><small>${esc(f.earliest||'—')} ~ ${esc(f.latest||'—')}</small></td></tr>`).join('')
     ||`<tr><td colspan="4"><div class="empty">该目录下没有子目录${fd.direct_files?`，仅有 ${nf(fd.direct_files)} 个文件`:''}。</div></td></tr>`;
-  const capped=fd.omitted?`本层共 ${nf(fd.children_at_level)} 个子目录，按文件数展示前 ${nf(fd.items.length)} 个，还有 ${nf(fd.omitted)} 个未列出——请用右侧搜索定位。`:'';
+  const capped=fd.omitted?`本层共 ${nf(fd.children_at_level)} 个子目录，按文件数展示前 ${nf(fd.items.length)} 个，还有 ${nf(fd.omitted)} 个未列出，可通过文档检索继续定位。`:'';
   card.innerHTML=`<div class="card-head"><h2>目录分布（全库共 ${nf(fd.total_folders)} 个目录）</h2><span class="hint">${esc(fd.note||'点击目录逐层下钻，面包屑或“返回上一级”回退')}</span></div>
   ${capped?`<div class="banner">${capped}</div>`:''}
   <div class="controls" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">${crumbs}<span style="flex:1"></span>
     ${atRoot?'':'<button class="secondary" id="fd-up">↑ 返回上一级</button>'}
     <button class="secondary" id="fd-files">查看本层文件（${nf(fd.direct_files)}）</button></div>
-  <div class="grid two-cols">
-    <div class="table-wrap" style="max-height:340px;overflow-y:auto"><table class="data-table"><thead><tr><th>子目录</th><th class="num">含子目录</th><th class="num">直属</th><th>时间跨度</th></tr></thead><tbody>${rows}</tbody></table></div>
-    <div><div class="controls"><input class="input" id="ws-q" placeholder="在本库内按文件名搜索" style="flex:1"><button class="secondary" id="ws-q-btn">搜索</button></div>
-      <div id="bl-results" class="section-gap"><div class="empty">点击目录或输入关键字查看文件。</div></div></div>
-  </div>`;
+    <div class="table-wrap" style="max-height:340px;overflow-y:auto"><table class="data-table"><thead><tr><th>子目录</th><th class="num">含子目录</th><th class="num">直属</th><th>时间跨度</th></tr></thead><tbody>${rows}</tbody></table></div>`;
   card.querySelectorAll('[data-fdrill]').forEach(x=>x.onclick=()=>gotoFolder(x.dataset.fdrill));
   card.querySelectorAll('[data-fcrumb]').forEach(x=>x.onclick=()=>gotoFolder(x.dataset.fcrumb));
   const up=card.querySelector('#fd-up');if(up)up.onclick=()=>gotoFolder(fd.parent_of_current||'');
-  card.querySelector('#fd-files').onclick=()=>{state.bl={query:'',ws:st.ws,offset:0,folder:fd.parent};blSearch()};
-  const wsBtn=card.querySelector('#ws-q-btn');
-  wsBtn.onclick=()=>{state.bl={query:card.querySelector('#ws-q').value,ws:st.ws,offset:0};blSearch()};
-  card.querySelector('#ws-q').onkeydown=e=>{if(e.key==='Enter')wsBtn.click()}}
+  card.querySelector('#fd-files').onclick=()=>exploreRoute('documents',{ws:st.ws,wsName:state.coverageNames[st.ws],
+    folder:fd.parent||'(根目录)',folderName:fd.breadcrumb.at(-1)?.name||'根目录'});
+}
 
-async function gotoFolder(parent){const st=state.fold;if(!st)return;
-  try{st.data=await api(`/api/v1/baseline/workspaces/${encodeURIComponent(st.ws)}/folders?`+new URLSearchParams({parent}));
-    renderFolderPanel();
-    /* 下钻即换上下文：右侧文件列表跟着回到"未选择"，否则留着上一层的结果会误读。 */
-    state.bl={query:'',ws:st.ws,offset:0}}
-  catch(e){if(!aborted(e))toast(e.message)}}
+async function gotoFolder(parent){
+  const st=state.fold;if(!st)return;
+  try{
+    const currentFolder=Symbol();st.pending=currentFolder;
+    const data=await api(`/api/v1/baseline/workspaces/${encodeURIComponent(st.ws)}/folders?`+new URLSearchParams({parent}));
+    if(state.fold===st&&st.pending===currentFolder){st.data=data;renderFolderPanel()}
+  }catch(e){if(!aborted(e))toast(e.message)}
+}
 
 async function workspaceDetail(id){const controller=navAbort;const[m,g,fd]=await Promise.all([api('/api/v1/metrics/workspaces/'+id+'/months'),optional(api('/api/v1/workspaces/'+id)),optional(api('/api/v1/baseline/workspaces/'+id+'/folders'))]);
   try{await loadWorkspaceNames()}catch(e){if(aborted(e))throw e}
   const name=state.coverageNames[id]||id;
   ensureCurrentNav(controller);
   shell('知识库详情',name,`
-  <section class="card"><div class="card-head"><h2>月度入库分布（基线 + 增量，共 ${nf(m.total_files)} 个文件）</h2><button class="secondary" id="back">返回</button></div><div id="wsChart" class="chart"></div></section>
+  <section class="card kg-panel"><div class="kg-panel-heading"><div><h2>知识库新增趋势</h2><p>${nf(m.total_files)} 份文件 · 点击月份查看每日新增</p></div><div class="controls"><button class="secondary" id="back">← 返回知识库</button><button class="primary" id="ws-find">检索此库文档 →</button></div></div><div id="wsChart" class="chart"></div></section>
   ${fd?'<section class="card section-gap" id="folderCard"><div class="empty loading">正在加载目录…</div></section>':''}
   ${g?`<section class="grid two-cols section-gap"><form class="card" id="governance-form"><h2>治理归属与角色</h2><div class="form-grid" style="margin-top:12px">
     <label class="form-field"><span class="field-label">归属部门 ID</span><input class="input" name="owner_department_id" value="${esc(g.owner_department_id||'')}"></label>
@@ -558,11 +393,14 @@ async function workspaceDetail(id){const controller=navAbort;const[m,g,fd]=await
     <label class="form-field full"><span class="field-label">审核员（employeeKey，逗号分隔）</span><input class="input" name="reviewers" value="${esc((g.reviewers||[]).join(','))}"></label></div>
     <p class="hint">员工归属以 bi_center 契约为准；仅 matched 且 includeInOfficialStats 的身份进入正式统计。</p><button class="primary">保存治理配置</button></form>
   <section class="card"><h2>基本信息</h2><p class="hint">知识库 ID：${esc(id)}</p><p class="hint">创建：${fmt((g.source_created_at||'').slice(0,10))} · 最近更新：${fmt((g.source_updated_at||'').slice(0,10))}</p>${g.url?`<p class="hint"><a href="${safeLink(g.url)}" target="_blank" rel="noopener">在钉钉中打开 ↗</a></p>`:''}<p class="hint">实时同步文档数：${nf(g.document_count)}</p></section></section>`:''}`);
-  renderChart('wsChart',stackedOption(m.months.map(x=>({month:x.month,routine:x.count,bulk_import:0}))));
-  state.bl={query:'',ws:id,offset:0};
+  const months=m.months.map(row=>({label:row.month,total:row.count}));
+  renderChart('wsChart',lineOption(months,'trend'));
+  bindChartDrill('wsChart',{keys:months.map(row=>row.label),labels:months.map(row=>row.label),
+    onDrill:month=>goToAnalysis('',month,'',{id,name})});
   state.fold=fd?{ws:id,data:fd}:null;
   renderFolderPanel();
   document.querySelector('#back').onclick=()=>goBack('workspaces');
+  document.querySelector('#ws-find').onclick=()=>exploreRoute('documents',{ws:id,wsName:name});
   const form=document.querySelector('#governance-form');
   if(form)form.onsubmit=async e=>{e.preventDefault();const f=new FormData(e.currentTarget),arr=k=>String(f.get(k)||'').split(',').map(x=>x.trim()).filter(Boolean);
     await api('/api/v1/workspaces/'+id+'/governance',{method:'PATCH',body:JSON.stringify({owner_department_id:f.get('owner_department_id'),owner_department_name:f.get('owner_department_name'),owner_biz_group_name:f.get('owner_biz_group_name'),administrators:arr('administrators'),reviewers:arr('reviewers')})});toast('治理配置已保存')}}
@@ -618,7 +456,11 @@ function diagnosticItems(d){
 }
 async function diagnostics(){const controller=navAbort;
   const sections=['connectivity','usage','sync','notifications','performance'];
-  shell('连接诊断','查看本地运行状态，按需测试外部连接。',sections.map(name=>`<section class="card section-gap" id="diagnostic-${name}"><div class="empty loading">正在读取状态…</div></section>`).join(''));
+  const collapsed={sync:'历史采集异常',notifications:'评审通知记录',performance:'接口性能'};
+  shell('运行状态','查看采集额度、外部连接和历史异常。',sections.map(name=>{
+    const content=`<section ${collapsed[name]?'':'class="card section-gap"'} id="diagnostic-${name}"><div class="empty loading">正在读取状态…</div></section>`;
+    return collapsed[name]?`<details class="card section-gap kg-operation-detail"><summary>${collapsed[name]}</summary>${content}</details>`:content;
+  }).join(''));
   function section(name,path,renderSection){const box=document.getElementById('diagnostic-'+name);let generation=0;
     const bindProbes=d=>box.querySelectorAll('[data-probe]').forEach(button=>button.onclick=async()=>{
       button.disabled=true;const target=button.dataset.probe,attempt=generation;
@@ -632,7 +474,14 @@ async function diagnostics(){const controller=navAbort;
         box.innerHTML=renderSection(d);bindProbes(d);
       }catch(e){if(aborted(e)||controller!==navAbort||attempt!==generation)return;
         box.innerHTML=`<h2>此项暂时无法加载</h2><p class="hint">${esc(e.message)}</p><button class="secondary">重试此项</button>`;box.querySelector('button').onclick=load}
-    };return load()
+    };
+    if(collapsed[name]){
+      const detail=box.parentElement;
+      let loaded=false;
+      detail?.addEventListener('toggle',()=>{if(detail.open&&!loaded){loaded=true;load()}});
+      return;
+    }
+    return load();
   }
   await Promise.allSettled([
     section('connectivity','/api/v1/diagnostics/connectivity',diagnosticItems),
@@ -741,12 +590,12 @@ function renderUser(u){const box=document.querySelector('#userBox');if(!box)retu
 /* ---- hash router：#/视图、#/doc/:id、#/ws/:id。浏览器前进/后退可用，
    详情页"返回"走 history.back() 回到真实来源页。 ---- */
 const views={overview,increments,documents,reviews,rules,workspaces,models,diagnostics};
-function routeOf(hash){const h=(hash||'').replace(/^#\/?/,'');const i=h.indexOf('/');
+function routeOf(hash){const h=(hash||'').split('?')[0].replace(/^#\/?/,'');const i=h.indexOf('/');
   const head=i<0?h:h.slice(0,i),rest=i<0?'':decodeURIComponent(h.slice(i+1));
-  if(head==='doc'&&rest)return{view:'documents',run:()=>documentDetail(rest)};
-  if(head==='ws'&&rest)return{view:'workspaces',run:()=>workspaceDetail(rest)};
-  if(views[head])return{view:head,run:views[head]};
-  return{view:'overview',run:overview}}
+  if(head==='doc'&&rest)return{view:'documents',key:h,run:()=>documentDetail(rest)};
+  if(head==='ws'&&rest)return{view:'workspaces',key:h,run:()=>workspaceDetail(rest)};
+  if(views[head])return{view:head,key:head,run:views[head],local:head==='increments'||head==='documents'};
+  return{view:'overview',key:'overview',run:overview}}
 /* 页面骨架：点击导航后立刻有反馈，不再停在上一页直到接口返回；高度也和
    真实内容接近，落地时不会再把页面顶一下。 */
 function pageSkeleton(){disposeCharts();
@@ -754,17 +603,43 @@ function pageSkeleton(){disposeCharts();
   <div class="grid metrics" aria-hidden="true">${'<div class="skeleton skeleton-card"></div>'.repeat(4)}</div>
   <div class="skeleton skeleton-chart" aria-hidden="true"></div>
   <div class="skeleton skeleton-table" aria-hidden="true"></div>`}
-function render(){if(!state.authReady)return;if(navAbort)navAbort.abort();
+function render({restore=false,restoreMatch=false}={}){if(!state.authReady)return;if(navAbort)navAbort.abort();
   navAbort=window.AbortController?new AbortController():null;
-  const r=routeOf(location.hash);state.view=r.view;document.body.classList.remove('sidebar-open');
-  document.querySelectorAll('.nav').forEach(b=>b.classList.toggle('active',b.dataset.view===r.view));
-  pageSkeleton();
-  r.run().catch(e=>{if(aborted(e)||state.loginRedirecting)return;disposeCharts();app.innerHTML=`<section class="card"><h2>加载失败</h2><p class="hint">${esc(e.message)}</p><button class="secondary" onclick="location.reload()">重试</button></section>`})}
-function navigate(view){const h='#/'+view;if(location.hash===h){render()}else{location.hash=h}}
-const goDoc=id=>{location.hash='#/doc/'+encodeURIComponent(id)};
-const goWs=id=>{location.hash='#/ws/'+encodeURIComponent(id)};
+  const r=routeOf(location.hash),local=r.local&&state.routeKey===r.key&&Boolean(document.querySelector(r.key==='increments'?'#treeCard':'#bl-results'));
+  state.renderEntry=ensureExplorerEntry();
+  const position=restore||!local?explorerPosition(location.hash,restoreMatch):null;
+  const anchor=history.state?.resultAnchor&&!restore;
+  state.routeKey=r.key;
+  state.renderHash=location.hash;
+  state.view=r.view;document.body.classList.remove('sidebar-open');
+  document.querySelectorAll('.nav').forEach(b=>{
+    const active=b.dataset.view===(r.view==='increments'?'overview':r.view);
+    b.classList.toggle('active',active);
+    if(active){b.setAttribute('aria-current','page');const menu=b.closest('details');if(menu)menu.open=true}
+    else b.removeAttribute('aria-current');
+  });
+  const controller=navAbort;
+  if(!local){pageSkeleton();if(!position)window.scrollTo(0,0)}
+  return r.run({local,position,anchor}).then(loaded=>{
+    if(controller!==navAbort)return;
+    if(loaded===false)return;
+    if(position)restoreExplorerPosition(position);
+    else if(anchor)document.querySelector('#kg-search-results')?.scrollIntoView({block:'start'});
+  })
+    .catch(e=>{if(aborted(e)||state.loginRedirecting)return;disposeCharts();app.innerHTML=`<section class="card"><h2>加载失败</h2><p class="hint">${esc(e.message)}</p><button class="secondary" onclick="location.reload()">重试</button></section>`})}
+function navigate(view){const h='#/'+view;if(location.hash===h){render()}else{rememberPagePosition();location.hash=h}}
+const goDoc=id=>{rememberPagePosition();location.hash='#/doc/'+encodeURIComponent(id)};
+const goWs=id=>{rememberPagePosition();location.hash='#/ws/'+encodeURIComponent(id)};
 function goBack(fallback){if(state.depth>0){history.back()}else{navigate(fallback)}}
-window.addEventListener('hashchange',()=>{state.depth++;render()});
+history.scrollRestoration='manual';
+function restoreNavigation(){
+  if(state.renderHash===location.hash)return;
+  saveExplorerPosition(state.renderHash);
+  state.depth++;
+  render({restore:true});
+}
+window.addEventListener('hashchange',restoreNavigation);
+window.addEventListener('popstate',restoreNavigation);
 document.querySelectorAll('.nav').forEach(b=>b.onclick=()=>navigate(b.dataset.view));
 document.querySelector('#menuBtn').onclick=()=>document.body.classList.toggle('sidebar-open');
 document.querySelector('#backdrop').onclick=()=>document.body.classList.remove('sidebar-open');

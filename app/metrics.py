@@ -306,8 +306,28 @@ def _latest_review_scores_by_period(db: Session, level: str, year: str = "", mon
     }
 
 
+def distribution_key(group_by, workspace, uploader, department, biz_group, person, owner_department=""):
+    if person or (group_by == "owner" and owner_department):
+        return (workspace.name, workspace.workspace_id) if workspace else ("未登记知识库", "")
+    if group_by == "owner":
+        return (workspace.owner_department_name or "未登记归属") if workspace else "未登记归属", ""
+    if biz_group:
+        return uploader["name"] or "未映射", uploader["user_id"] if uploader["matched"] else ""
+    if department:
+        return uploader["biz_group_name"] or "未分配业务组", ""
+    return uploader["department_name"] or "未映射", ""
+
+
+def distribution_rows(buckets, workspace_groups=False):
+    return [{"label": label, "person_key": "" if workspace_groups else key,
+             "workspace_id": key if workspace_groups else "", "total": count, "bulk": bulk, "routine": count - bulk}
+            for (label, key), (count, bulk) in sorted(buckets.items(), key=lambda row: (-row[1][0], row[0]))]
+
+
 def increments_tree(db: Session, year: str = "", month: str = "", department: str = "",
-                    biz_group: str = "", person: str = "", scope: str = "") -> dict[str, Any]:
+                    biz_group: str = "", person: str = "", scope: str = "", group_by: str = "",
+                    owner_department: str = "", workspace_id: str = "", day: str = "",
+                    include_scores: bool = True, exact_org: bool = False) -> dict[str, Any]:
     """Year -> month -> day drill over the cached increment counters.
 
     ``rd_system`` is a knowledge-base ownership scope.  Uploader organization
@@ -316,21 +336,29 @@ def increments_tree(db: Session, year: str = "", month: str = "", department: st
     """
     from . import page_metrics
     if page_metrics.enabled():
-        return page_metrics.increments_tree(db, year=year, month=month, department=department, biz_group=biz_group, person=person, scope=scope)
+        return page_metrics.increments_tree(db, year=year, month=month, department=department, biz_group=biz_group,
+                                            person=person, scope=scope, group_by=group_by, owner_department=owner_department,
+                                            workspace_id=workspace_id, day=day, include_scores=include_scores, exact_org=exact_org)
     data = collected(db)
     robots = data["robots"]
     creators: set[str] | None = None
     filter_label = ""
+    employees = {}
+    if department or biz_group or person or group_by == "uploader":
+        employees = {row.user_id: row for row in db.scalars(select(EmployeeMap))}
     if department or biz_group or person:
-        rows = db.scalars(select(EmployeeMap)).all()
+        rows = employees.values()
         picked = [row for row in rows
-                  if (not department or department in (row.department_name or ""))
-                  and (not biz_group or biz_group in (row.biz_group_name or ""))
+                  if (not department or (department == row.department_name if exact_org else department in (row.department_name or "")))
+                  and (not biz_group or (biz_group == row.biz_group_name if exact_org else biz_group in (row.biz_group_name or "")))
                   and (not person or person in (row.name or "") or person == row.user_id)]
         creators = {row.user_id for row in picked}
         parts = [part for part in (department, biz_group, person) if part]
         filter_label = " / ".join(parts) + f"（{len(picked)} 人）"
-    rd_workspace_ids: set[str] = set()
+    workspace_lookup = {}
+    if group_by or owner_department or scope == "rd_system":
+        workspace_lookup = {w.workspace_id: w for w in db.scalars(select(Workspace).where(Workspace.is_active.is_(True)))}
+    workspace_ids = None
     if scope == "rd_system":
         latest_scope_month = db.scalar(select(func.max(EmployeeOrgMonth.month))) or ""
         if not latest_scope_month:
@@ -344,47 +372,58 @@ def increments_tree(db: Session, year: str = "", month: str = "", department: st
         ).all())
         if not rd_departments:
             raise OrganizationScopeCacheMissingError([latest_scope_month])
-        rd_workspace_ids = set(db.scalars(
-            select(Workspace.workspace_id).where(
-                Workspace.is_active.is_(True),
-                Workspace.owner_department_name.in_(rd_departments),
-            )
-        ).all())
+        from .service import workspace_level
+        workspace_ids = {key for key, workspace in workspace_lookup.items()
+                         if workspace.owner_department_name in rd_departments and workspace_level(workspace.name) != "I"}
+    if owner_department:
+        owner_ids = {key for key, workspace in workspace_lookup.items()
+                     if (workspace.owner_department_name or "未登记归属") == owner_department}
+        workspace_ids = owner_ids if workspace_ids is None else workspace_ids & owner_ids
+    if workspace_id:
+        workspace_ids = {workspace_id} if workspace_ids is None else workspace_ids & {workspace_id}
     buckets: dict[str, list[int]] = {}
+    groups = collections.defaultdict(lambda: [0, 0])
     source_rows = (
-        ((creator, day, count) for (workspace_id, creator, day), count
-         in data["workspace_creator_day"].items() if workspace_id in rd_workspace_ids)
-        if scope == "rd_system"
-        else ((creator, day, count) for (creator, day), count in data["creator_day"].items())
+        ((workspace_id, creator, day, count) for (workspace_id, creator, day), count
+         in data["workspace_creator_day"].items() if workspace_ids is None or workspace_id in workspace_ids)
+        if group_by or workspace_ids is not None
+        else ((None, creator, day, count) for (creator, day), count in data["creator_day"].items())
     )
-    for creator, day, count in source_rows:
+    for ws, creator, row_day, count in source_rows:
         if creators is not None and creator not in creators:
             continue
         if month:
-            if not day.startswith(month):
+            if not row_day.startswith(month):
                 continue
-            key = day
+            key = row_day
         elif year:
-            if not day.startswith(year):
+            if not row_day.startswith(year):
                 continue
-            key = day[:7]
+            key = row_day[:7]
         else:
-            key = day[:4]
+            key = row_day[:4]
         bucket = buckets.setdefault(key, [0, 0])
         bucket[0] += count
         # A person's bulk signature is organization-wide for the day; the
         # scoped workspace count alone must not downgrade part of a migration.
-        person_day_total = data["creator_day"].get((creator, day), 0)
-        if creator in robots or person_day_total >= PERSON_DAY_BULK_MIN:
-            bucket[1] += count
+        person_day_total = data["creator_day"].get((creator, row_day), 0)
+        bulk = count if creator in robots or person_day_total >= PERSON_DAY_BULK_MIN else 0
+        bucket[1] += bulk
+        if group_by and (not day or row_day == day):
+            uploader = _person(creator, employees.get(creator)) if group_by == "uploader" else None
+            group = groups[distribution_key(group_by, workspace_lookup.get(ws),
+                                            uploader, department, biz_group, person, owner_department if exact_org else "")]
+            group[0] += count
+            group[1] += bulk
     level = "day" if month else ("month" if year else "year")
     keys = sorted(buckets, reverse=(level == "year"))  # recent years on top
     scores = _latest_review_scores_by_period(
         db, level, year=year, month=month, creators=creators,
-        workspace_ids=rd_workspace_ids if scope == "rd_system" else None,
-    )
+        workspace_ids=workspace_ids,
+    ) if include_scores else {}
     return {"level": level, "year": year, "month": month, "filter_label": filter_label,
-            "scope": scope,
+            "scope": scope, "day": day, "group_by": group_by,
+            "breakdown": distribution_rows(groups, bool(person or (exact_org and group_by == "owner" and owner_department))),
             "scope_label": "研发体系七部门（知识库归属口径）" if scope == "rd_system" else "全部部门",
             "person_day_bulk_min": PERSON_DAY_BULK_MIN,
             "rows": [{"key": key, "total": buckets[key][0], "bulk": buckets[key][1],

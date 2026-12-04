@@ -57,6 +57,22 @@ def counts(db):
     return dict(db.execute(select(BIInventory.workspace_id, BIInventory.file_count)).all())
 
 
+def rd_dashboard_progress(db, year, month):
+    import json
+    from .bi_models import BIStatPartition
+    from .bi_push_contract import RD_PREFIX
+
+    prior = [f'{year - 1}-{number:02d}' for number in range(1, 13)]
+    current = [f'{year}-{number:02d}' for number in range(1, month + 1)]
+    rows = db.execute(select(BIStatPartition.partition_key, BIStatPartition.payload_json)
+                      .where(BIStatPartition.partition_key.in_([RD_PREFIX + m for m in prior + current])))
+    uploaded = {key[len(RD_PREFIX):]: json.loads(payload)['uploadedFileCount'] for key, payload in rows}
+    baseline = sum(uploaded[m] for m in prior) if all(m in uploaded for m in prior) else None
+    total = sum(uploaded[m] for m in current) if all(m in uploaded for m in current) else None
+    return {'year': year, 'baseline': baseline, 'current': total, 'target': 500,
+            'rate': round(total * 100 / baseline, 2) if baseline and total is not None else None}
+
+
 def person_lookup(db, rows=None):
     from .metrics import robot_ids
     if rows is None:
@@ -202,45 +218,64 @@ def department_rollup(db, month=''):
     return {'month': month, 'items': [{'department_name': r['department_name'], 'files': r['delta'], 'uploaders': r['uploaders']} for r in d['items']]}
 
 
-def increments_tree(db, year='', month='', department='', biz_group='', person='', scope=''):
+def increments_tree(db, year='', month='', department='', biz_group='', person='', scope='', group_by='',
+                    owner_department='', workspace_id='', day='', include_scores=True, exact_org=False):
     import json
-    from .metrics import collected, PERSON_DAY_BULK_MIN
+    from .metrics import collected, distribution_key, distribution_rows, PERSON_DAY_BULK_MIN
     from .bi_models import BIFileFact
     from .db import ReviewInstance
+    from .service import workspace_level
     data, names = collected(db), spaces(db)
-    selected_rows = [r for r in data['typed_rows'] if r[3] and (not month or r[3].startswith(month)) and (not year or r[3].startswith(year))]
-    resolve = person_lookup(db, selected_rows) if any((department, biz_group, person)) else None
     rd = defaultdict(set)
     if scope == 'rd_system':
         for m, dept in db.execute(select(EmployeeOrgMonth.month, EmployeeOrgMonth.department_name).where(EmployeeOrgMonth.is_rd_system.is_(True)).distinct()):
             rd[m].add(dept)
     missing = set()
-    def selected(ws, kind, source, day):
-        if not day or month and not day.startswith(month) or year and not day.startswith(year) or ws not in names:
+    def in_scope(ws, row_day):
+        if (not row_day or month and not row_day.startswith(month) or year and not row_day.startswith(year)
+                or ws not in names or workspace_id and ws != workspace_id):
+            return False
+        workspace = names[ws]
+        if owner_department and (workspace.owner_department_name or '未登记归属') != owner_department:
             return False
         if scope == 'rd_system':
-            if day[:7] not in rd:
-                missing.add(day[:7])
+            if workspace_level(workspace.name) == 'I':
                 return False
-            if names[ws].owner_department_name not in rd[day[:7]]:
+            if row_day[:7] not in rd:
+                missing.add(row_day[:7])
                 return False
-        if resolve:
-            p = resolve(day[:7], kind, source)
-            if department and department not in p['department_name'] or biz_group and biz_group not in p['biz_group_name'] or person and person not in p['name'] and person not in (source, p['user_id']):
+            if workspace.owner_department_name not in rd[row_day[:7]]:
                 return False
         return True
+    selected_rows = [r for r in data['typed_rows'] if in_scope(r[0], r[3])]
+    resolve = person_lookup(db, selected_rows) if group_by == 'uploader' or any((department, biz_group, person)) else None
+
+    def matches_person(p, source):
+        org_match = (department == p['department_name'] if exact_org else department in p['department_name'])
+        group_match = (biz_group == (p['biz_group_name'] or '未分配业务组') if exact_org else biz_group in p['biz_group_name'])
+        person_match = person == p['user_id'] if exact_org else person in (source, p['user_id']) or person in p['name']
+        return not (department and not org_match or biz_group and not group_match
+                    or person and not person_match)
+
     buckets, scores = defaultdict(lambda: [0, 0]), defaultdict(lambda: [0.0, 0])
+    groups = defaultdict(lambda: [0, 0])
     length = 10 if month else 7 if year else 4
-    for ws, kind, source, day, count in data['typed_rows']:
-        if selected(ws, kind, source, day):
-            b = buckets[day[:length]]
-            b[0] += count
-            if source in data['robots'] or bool(source) and data['creator_day'].get((source, day), 0) >= PERSON_DAY_BULK_MIN:
-                b[1] += count
+    for ws, kind, source, row_day, count in selected_rows:
+        uploader = resolve(row_day[:7], kind, source) if resolve else None
+        if uploader and not matches_person(uploader, source):
+            continue
+        bulk = count if source in data['robots'] or bool(source) and data['creator_day'].get((source, row_day), 0) >= PERSON_DAY_BULK_MIN else 0
+        bucket = buckets[row_day[:length]]
+        bucket[0] += count
+        bucket[1] += bulk
+        if group_by and (not day or row_day == day):
+            group = groups[distribution_key(group_by, names[ws], uploader, department, biz_group, person, owner_department if exact_org else '')]
+            group[0] += count
+            group[1] += bulk
     # Only reviewed node primary keys, fetched in bounded batches. No document
     # inventory, attachment, body, or full file-fact scan is needed for daily scores.
     cursor = ''
-    while True:
+    while include_scores:
         ids = list(db.scalars(select(ReviewInstance.node_id).where(ReviewInstance.review_scope == 'full_content', ReviewInstance.node_id > cursor)
                               .distinct().order_by(ReviewInstance.node_id).limit(500)))
         if not ids:
@@ -248,7 +283,8 @@ def increments_tree(db, year='', month='', department='', biz_group='', person='
         for payload in db.scalars(select(BIFileFact.projection_json).where(BIFileFact.node_id.in_(ids))):
             p = json.loads(payload)
             q = p.get('quality') if p else None
-            if q and selected(p['workspaceId'], p['kind'], p['creator'], p['day']):
+            if q and in_scope(p['workspaceId'], p['day']) and (not resolve or
+                    matches_person(resolve(p['day'][:7], p['kind'], p['creator']), p['creator'])):
                 value = scores[p['day'][:length]]
                 value[0] += float(q['scoreSum'])
                 value[1] += q['scoredDocumentCount']
@@ -256,7 +292,9 @@ def increments_tree(db, year='', month='', department='', biz_group='', person='
     if missing:
         raise HTTPException(409, {'code': 'organization_scope_cache_missing', 'message': '对应月份的研发组织缓存尚未就绪。', 'missing_months': sorted(missing)})
     return {'level': 'day' if month else 'month' if year else 'year', 'year': year, 'month': month,
-            'filter_label': ' / '.join(x for x in [department, biz_group, person] if x), 'scope': scope,
+            'filter_label': ' / '.join(x for x in [owner_department, department, biz_group, person] if x), 'scope': scope,
+            'day': day, 'group_by': group_by,
+            'breakdown': distribution_rows(groups, bool(person or (exact_org and group_by == 'owner' and owner_department))),
             'scope_label': '研发体系七部门（知识库归属口径）' if scope == 'rd_system' else '全部部门',
             'person_day_bulk_min': PERSON_DAY_BULK_MIN,
             'rows': [{'key': k, 'total': n, 'bulk': b, 'routine': n-b,

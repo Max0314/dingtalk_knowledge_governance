@@ -74,6 +74,7 @@ test('authorization uses only the official login host and keeps the deep link', 
 });
 
 const workspaceCode = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
+const explorerCode = fs.readFileSync(path.join(__dirname, '../static/explore.js'), 'utf8');
 async function workspace(reply) {
   const replacements = [], rendered = [], requests = [];
   const context = vm.createContext({URL, AbortController, setTimeout, clearTimeout,
@@ -90,6 +91,7 @@ async function workspace(reply) {
     },
     recordRender: () => rendered.push(true)
   });
+  vm.runInContext(explorerCode, context);
   vm.runInContext(workspaceCode, context);
   // Instrument rendering before the awaited auth request resumes.
   vm.runInContext('render = recordRender;', context);

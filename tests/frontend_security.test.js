@@ -1,5 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const source=fs.readFileSync(require('node:path').join(__dirname,'../static/app.js'),'utf8');
+const explorer=fs.readFileSync(require('node:path').join(__dirname,'../static/explore.js'),'utf8');
 function helpers(){const context=vm.createContext({URL,location:{href:'https://example.test/knowledge_governance/'},state:{coverageNames:{}}});
   vm.runInContext(source.slice(source.indexOf('const nf='),source.indexOf('const COLOR=')),context);return context}
 test('HTML text and quoted attributes escape metadata, preserving the original text',()=>{
@@ -14,15 +15,14 @@ test('external document links reject active schemes and URL credentials',()=>{
   context.url='https://example.test/document?a=1&b=2';
   assert.equal(vm.runInContext('safeLink(url)',context),'https://example.test/document?a=1&amp;b=2');
 });
-test('unified document table renders malicious metadata as text, not HTML or a live script link',()=>{
+test('search results render malicious titles, paths and uploaders as text',()=>{
   const context=helpers();
-  vm.runInContext(source.slice(source.indexOf('function fileTable('),source.indexOf('function renderFilesBox(')),context);
-  context.data={items:[{node_id:'"><img src=x onerror=alert(1)>',name:'<svg onload=alert(1)>',
-    uploader_name:'<script>alert(1)</script>',department_name:'"><iframe src=x>',verdict:'" onclick="alert(1)',
-    url:'javascript:alert(1)',has_detail:true,created_at:'2026-10-10'}],total:1,offset:0,limit:50};
-  const html=vm.runInContext('fileTable(data)',context);
+  vm.runInContext(explorer,context);
+  context.items=[{kind:'file',name:'<svg onload=alert(1)>',path:[{name:'<img src=x onerror=alert(1)>'}],
+    uploader_name:'<script>alert(1)</script>',workspace_name:'"><iframe src=x>',url:'javascript:alert(1)',created_day:'2026-10-10'}];
+  const html=vm.runInContext('searchResultMarkup(items)',context);
   assert.ok(!/<(?:img|svg|iframe|script)\b/.test(html));assert.ok(!html.includes('href="javascript:'));
-  assert.ok(html.includes('&lt;svg'));assert.ok(html.includes('href="#"'));
+  assert.ok(html.includes('&lt;svg'));assert.ok(html.includes('&lt;img'));assert.ok(!html.includes('href="#"'));
 });
 test('review details escape model-generated findings and document metadata',async()=>{
   const context=helpers();let output='';

@@ -223,8 +223,12 @@ def dashboard(db: Session = Depends(db_session)):
     # SQL：这里原先把整张 review_instances（含 dimensions/findings 两个 JSON
     # 列）拉进 Python 只为算两个平均分，正是 metrics._collect 警告过的反模式。
     from . import page_metrics
+    rd_progress = None
     if page_metrics.enabled():
+        from .api_usage import CST
         from .bi_models import BIQualityMonth
+        local_time = now.astimezone(CST)
+        rd_progress = page_metrics.rd_dashboard_progress(db, local_time.year, local_time.month)
         names = page_metrics.spaces(db)
         rows = db.execute(select(BIQualityMonth.month, func.sum(BIQualityMonth.score_sum), func.sum(BIQualityMonth.scored_count))
                           .where(BIQualityMonth.workspace_id.in_(names)).group_by(BIQualityMonth.month)).all()
@@ -279,6 +283,7 @@ def dashboard(db: Session = Depends(db_session)):
             "month_average_score": round(month_average, 1) if month_average is not None else None,
         },
         "org_context": org_context,
+        "rd_progress": rd_progress,
         "monthly": increments["rows"][-14:],
         "yearly": increments["yearly"],
     }
@@ -297,7 +302,12 @@ def metrics_coverage(db: Session = Depends(db_session)):
 @app.get("/api/v1/metrics/increments/tree")
 def metrics_increments_tree(year: str = Query(default="", pattern=r"^$|^\d{4}$"),
                             month: str = Query(default="", pattern=r"^$|^\d{4}-\d{2}$"),
+                            day: str = Query(default="", pattern=r"^$|^\d{4}-\d{2}-\d{2}$"),
                             scope: str = Query(default="", pattern=r"^$|^rd_system$"),
+                            group_by: str = Query(default="", pattern=r"^(?:owner|uploader)?$"),
+                            owner_department: str = Query(default="", max_length=255),
+                            workspace_id: str = Query(default="", max_length=128),
+                            include_scores: bool = True, exact_org: bool = False,
                             department: str = "", biz_group: str = "", person: str = "",
                             db: Session = Depends(db_session)):
     """Drillable increment composition: no params -> years (recent first);
@@ -305,7 +315,10 @@ def metrics_increments_tree(year: str = Query(default="", pattern=r"^$|^\d{4}$")
     population via the bi_center employee cache."""
     try:
         return metrics.increments_tree(db, year=year, month=month, department=department,
-                                       biz_group=biz_group, person=person, scope=scope)
+                                        biz_group=biz_group, person=person, scope=scope,
+                                        group_by=group_by, owner_department=owner_department,
+                                        workspace_id=workspace_id, day=day if month and day.startswith(month + "-") else "",
+                                        include_scores=include_scores, exact_org=exact_org)
     except metrics.OrganizationScopeCacheMissingError as exc:
         raise HTTPException(status_code=409, detail={
             "code": "organization_scope_cache_missing",
@@ -611,6 +624,36 @@ def files_unified(workspace_id: str = "", folder: str = "", query: str = "",
             "has_detail": doc is not None,
         })
     return {"total": total, "offset": offset, "limit": limit, "snapshot_id": snapshot, "items": items}
+
+
+@app.get("/api/v1/search/nodes")
+def search_nodes(query: str = Query(default="", max_length=140),
+                 kind: str = Query(default="all", pattern=r"^(all|file|folder)$"),
+                 workspace_id: str = Query(default="", max_length=128), folder: str = Query(default="", max_length=128),
+                 year: str = Query(default="", pattern=r"^$|^\d{4}$"),
+                 month: str = Query(default="", pattern=r"^$|^\d{4}-\d{2}$"),
+                 day: str = Query(default="", pattern=r"^$|^\d{4}-\d{2}-\d{2}$"),
+                 date_from: str = Query(default="", pattern=r"^$|^\d{4}-\d{2}-\d{2}$"),
+                 date_to: str = Query(default="", pattern=r"^$|^\d{4}-\d{2}-\d{2}$"),
+                 scope: str = Query(default="", pattern=r"^$|^rd_system$"),
+                 owner: str = Query(default="", max_length=255), uploader_department: str = Query(default="", max_length=255),
+                 biz_group: str = Query(default="", max_length=255), employee: str = Query(default="", max_length=128),
+                 uploader: str = Query(default="", max_length=128), cursor: str = Query(default="", max_length=2048),
+                 previous: bool = False, limit: int = Query(default=30, ge=1, le=60), db: Session = Depends(db_session)):
+    from .document_search import search
+
+    return search(db, query=query.strip(), kind=kind, workspace_id=workspace_id, folder=folder,
+                  year=year, month=month, day=day, date_from=date_from, date_to=date_to, scope=scope,
+                  owner=owner, uploader_department=uploader_department, biz_group=biz_group, employee=employee,
+                  uploader=uploader.strip(), cursor=cursor, previous=previous, limit=limit)
+
+
+@app.get("/api/v1/search/uploaders")
+def search_uploaders(query: str = Query(min_length=1, max_length=64),
+                     month: str = Query(default="", pattern=r"^$|^\d{4}-(0[1-9]|1[0-2])$"), db: Session = Depends(db_session)):
+    from .document_search import uploader_choices
+
+    return {"items": uploader_choices(db, query.strip(), month) if query.strip() else []}
 
 
 def file_inventory(db: Session, snapshot: str = ""):
@@ -1220,8 +1263,13 @@ def scoring_rule_rollback(config_id: int, history_id: int, request: Request, db:
 @app.get('/api/v1/runtime/status')
 def runtime_status(db: Session = Depends(db_session)):
     from .api_usage import CST
-    from .db import ScanCycle, ScanTask
+    from .db import AuditState, ScanCycle, ScanTask
     settings = get_settings()
+    audit = db.get(AuditState, 1)
+    push = None
+    if settings.bi_push_enabled:
+        from .bi_models import BIPushState
+        push = db.get(BIPushState, 1)
     month = datetime.now(CST).strftime('%Y-%m')
     cycle = db.get(ScanCycle, month)
     counts = dict(db.execute(select(ScanTask.status, func.count()).where(
@@ -1229,6 +1277,10 @@ def runtime_status(db: Session = Depends(db_session)):
         .group_by(ScanTask.status)).all()) if cycle else {}
     return {'registered_workspaces': db.scalar(select(func.count()).select_from(Workspace)),
             'audit_enabled': settings.audit_pull_enabled and settings.bridge_enabled,
+            'audit_through': datetime.fromtimestamp(audit.completed_end_ms / 1000, CST).isoformat()
+            if audit and audit.completed_end_ms is not None else None,
+            'bi_enabled': settings.bi_push_enabled,
+            'bi_updated_at': push.last_success_at.isoformat() if push and push.last_success_at else None,
             'review_enabled': settings.review_enabled and not settings.metadata_only,
             'notify_enabled': settings.notify_enabled and not settings.metadata_only,
             'scan': {'enabled': settings.full_scan_enabled, 'month': month,

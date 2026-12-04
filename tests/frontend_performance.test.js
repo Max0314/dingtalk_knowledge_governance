@@ -32,6 +32,18 @@ test('failed chart instance creation cannot loop forever while binding drill han
   await new Promise(resolve=>setImmediate(resolve));assert.equal(loads,1);
 });
 
+test('clicking within a time band drills even when it misses the series point',()=>{
+  let handler, selected;
+  const pointer={on(name,callback){handler=callback},off(){}};
+  const chart={on(){},off(){},getZr:()=>pointer,getModel:()=>({getComponent:()=>({coordinateSystem:{getRect:()=>({x:10,y:20,width:100,height:60})}})}),
+    convertFromPixel(finder,pixel){assert.equal(finder.xAxisIndex,0);assert.equal(pixel,60);return 1}};
+  const context=vm.createContext({charts:new Map([['time',chart]]),select:key=>{selected=key}});
+  vm.runInContext(source.slice(source.indexOf('function bindChartDrill'),source.indexOf('/* ---- scaffolding')),context);
+  vm.runInContext("bindChartDrill('time',{keys:['2026-09','2026-10'],labels:['9 月','10 月'],onDrill:select})",context);
+  handler({offsetX:60,offsetY:43,target:{}});
+  assert.equal(selected,'2026-10');
+});
+
 test('parallel diagnostic probes retain both results and independent busy buttons',async()=>{
   const pending={},buttons={};
   for(const target of ['dingtalk','bi_center']){

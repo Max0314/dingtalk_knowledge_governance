@@ -70,6 +70,76 @@ def test_production_statistics_use_preaggregates_and_keep_cst_dedup(local):
     assert not any('from documents' in q or 'from historical_file_nodes' in q for q in statements)
 
 
+def test_increment_distribution_matches_filtered_trend(local):
+    sessions, _ = local
+    with sessions() as db:
+        owner = metrics.increments_tree(db, year='2026', scope='rd_system', group_by='owner', owner_department='New')
+        uploader = metrics.increments_tree(db, month='2026-10', group_by='uploader')
+        filtered = metrics.increments_tree(db, month='2026-10', group_by='uploader', department='Old')
+    assert [row['label'] for row in owner['breakdown']] == ['New']
+    assert sum(row['total'] for row in owner['rows']) == sum(row['total'] for row in owner['breakdown']) == 2
+    assert [(row['label'], row['total']) for row in uploader['breakdown']] == [('Old', 1)]
+    assert [(row['label'], row['total']) for row in filtered['breakdown']] == [('Synthetic group', 1)]
+
+
+def test_day_drill_keeps_month_context_and_narrows_rank_without_score_reads(local):
+    sessions, bind = local
+    statements = []
+    def record(conn, cursor, sql, *args): statements.append(sql.lower())
+    event.listen(bind, 'before_cursor_execute', record)
+    try:
+        with sessions() as db:
+            data = metrics.increments_tree(db, month='2026-11', day='2026-11-01', scope='rd_system', group_by='owner',
+                                           owner_department='New', exact_org=True, include_scores=False)
+    finally:
+        event.remove(bind, 'before_cursor_execute', record)
+    assert [row['key'] for row in data['rows']] == ['2026-11-01', '2026-11-02']
+    assert [(row['workspace_id'], row['total']) for row in data['breakdown']] == [('good', 1)]
+    assert not any('from review_instances' in stmt or 'from documents' in stmt for stmt in statements)
+
+
+def test_document_search_matches_cst_scope_with_baseline_creation_time(local, monkeypatch):
+    from app import document_search
+    sessions, bind = local
+    monkeypatch.setattr(document_search, 'use_projected_statistics', lambda: True)
+    settings = Settings(_env_file=None, metadata_only=True, content_extract_enabled=False)
+    monkeypatch.setattr(document_search, 'get_settings', lambda: settings)
+    with sessions.begin() as db:
+        db.add_all([HistoricalFileNode(snapshot_id='synthetic-baseline', node_id='base', workspace_id='personal', node_type='file',
+                                       creator_user_id='union-a', source_created_at='2026-11-01T05:00:00+08:00'),
+                    Document(node_id='folder', workspace_id='good', name='专项资料', is_folder=True),
+                    Document(node_id='nested', workspace_id='good', name='架构说明', parent_node_id='folder',
+                             source_created_at='2026-11-01T03:00:00+08:00'),
+                    Document(node_id='pending', workspace_id='good', name='架构纪要', directory_pending=True,
+                             source_created_at='2026-11-01T09:00:00+08:00'),
+                    Document(node_id='yesterday', workspace_id='good', name='昨日记录', source_created_at='2026-10-31T15:59:59Z')])
+    parameters = dict(query='', kind='all', workspace_id='', folder='', year='', month='', day='', date_from='', date_to='',
+                      scope='', owner='', uploader_department='', biz_group='', employee='', uploader='', cursor='', previous=False, limit=30)
+    def search(db, **filters): return document_search.search(db, **(parameters | filters))
+    statements = []
+    def record(conn, cursor, sql, *args): statements.append(sql.lower())
+    event.listen(bind, 'before_cursor_execute', record)
+    try:
+        with sessions() as db:
+            scope = search(db, day='2026-11-01', scope='rd_system', owner='New', employee='employee-a', kind='file')
+            inside = search(db, workspace_id='good', folder='folder')
+            pending = search(db, query='架构纪要')
+            all_items = search(db, workspace_id='good')['items']
+            assert [row['workspace_id'] for row in search(db)['items'] if row['node_id'] == 'base'] == ['good']
+            first = search(db, workspace_id='good', limit=2)
+            second = search(db, workspace_id='good', limit=2, cursor=first['next_cursor'])
+            back = search(db, workspace_id='good', limit=2, cursor=second['previous_cursor'], previous=True)
+    finally:
+        event.remove(bind, 'before_cursor_execute', record)
+    assert [(row['node_id'], row['created_day']) for row in scope['items']] == [('base', '2026-11-01')]
+    assert inside['items'][0]['path'] == [{'node_id': 'folder', 'name': '专项资料'}]
+    assert pending['items'][0]['path'] is None
+    assert any(row['kind'] == 'folder' for row in all_items)
+    assert first['items'] + second['items'] == all_items[:4]
+    assert first['items'] == back['items']
+    assert not any('select count(' in stmt for stmt in statements)
+
+
 def test_personal_only_and_old_month_are_prepared_without_expanding_bi_scope(local):
     sessions, _ = local
     with sessions.begin() as db:
