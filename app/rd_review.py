@@ -186,15 +186,21 @@ def make_draft(db, *, node_ids, model_id, token_cap, attempt_cap, request_key, a
     months = {(local_day(d.source_created_at) or "")[:7] for d in docs.values()}
     members = _members(db, months)
     frozen = []
+    rule_versions = {}
     floor = (utcnow().astimezone(CST) - timedelta(days=90)).date().isoformat()
     for node in node_ids:
         doc = docs.get(node)
         item = inspect_candidate(doc, db.get(Workspace, doc.workspace_id), members, settings) if doc else None
         if not item or local_day(item["createdAt"]) < floor or sample_mode == "recent" and item["tier"] not in {"A", "B"}:
             raise PilotError("ineligible_pilot_document", 422)
+        if doc.department_name not in rule_versions:
+            row = resolve_rule_config(db, doc.department_name)
+            ref = (f"department:{row.department_name}@v{row.version}" if row.scope == "department" else f"global@v{row.version}") if row else "builtin"
+            rule_versions[doc.department_name] = (ref, effective_config(row.config if row else None))
+        item["oldRuleRef"], item["oldRuleConfig"] = rule_versions[doc.department_name]
         frozen.append(item)
     manifest_hash = digest([(i["nodeId"], i["version"], i["department"], i["month"], i["directoryVersion"],
-                             i["policyVersion"], i["genre"]) for i in frozen])
+                             i["policyVersion"], i["genre"], i["oldRuleRef"], i["oldRuleConfig"]) for i in frozen])
     batch = RDPilotBatch(id=str(uuid.uuid4()), request_key=request_key, request_hash=request_hash,
                          manifest_hash=manifest_hash, parent_batch=parent_batch, model_id=model_id, model_config_ref=config.version,
                          old_revision=OLD_REVISION, rubric_version=VERSION, sample_mode=sample_mode,
@@ -205,6 +211,7 @@ def make_draft(db, *, node_ids, model_id, token_cap, attempt_cap, request_key, a
         db.add(RDPilotSample(id=str(uuid.uuid4()), batch_id=batch.id, node_id=item["nodeId"], workspace_id=item["workspaceId"],
                              source_name=item["name"], node_version=item["version"], department=item["department"], org_month=item["month"],
                              directory_version=item["directoryVersion"], policy_version=item["policyVersion"],
+                             old_rule_ref=item["oldRuleRef"], old_rule_config=item["oldRuleConfig"],
                              genre_hint=item["genre"], position=position, state="queued"))
     db.commit()
     return batch
@@ -408,8 +415,8 @@ async def run_one(batch_id, sample_id, lease, model, settings):
             if RUBRICS[hint].tier == "D":
                 _finish(db, batch_id, sample_id, lease, "registry_only")
                 return
-            configured = resolve_rule_config(db, doc.department_name)
-            rules = effective_config(configured.config if configured else None)
+            rules = sample.old_rule_config
+            rule_ref = sample.old_rule_ref
             file_class = doc.file_class or classify(doc.extension)
             db.expunge(doc)
         dingtalk = DingtalkClient(settings)
@@ -452,6 +459,8 @@ async def run_one(batch_id, sample_id, lease, model, settings):
                                    rule_config=rules, genre_hint=hint, positions=positions)
             except ValueError as exc:
                 details = {"status": str(exc) if str(exc) in {"model_output_incomplete", "model_result_invalid"} else "model_result_invalid"}
+            if variant == "old":
+                details["ruleConfigRef"] = rule_ref
             with SessionLocal() as db:
                 if not _complete_call(db, batch_id, sample_id, lease, variant, attempt, completion, details):
                     _finish(db, batch_id, sample_id, lease, "failed", "token_reservation_exceeded", pause=True)

@@ -60,6 +60,8 @@ class RDPilotSample(Base):
     org_month: Mapped[str] = mapped_column(String(7))
     directory_version: Mapped[str] = mapped_column(String(128))
     policy_version: Mapped[str] = mapped_column(String(128))
+    old_rule_ref: Mapped[str] = mapped_column(String(160))
+    old_rule_config: Mapped[dict] = mapped_column(JSON)
     position: Mapped[int] = mapped_column(Integer)
     genre_hint: Mapped[str] = mapped_column(String(32))
     assignments: Mapped[dict] = mapped_column(JSON, default=dict)

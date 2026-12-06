@@ -136,6 +136,8 @@ def test_pair_uses_one_ephemeral_body_and_only_pilot_results(store, monkeypatch)
     monkeypatch.setattr(pilot, "fetch_document_content", fetch)
     with store() as db:
         batch = approved(db, ("D", "D-registry"), "comparison")
+        # A live edit to scoring parameters must not change the approved comparison.
+        monkeypatch.setattr(pilot, "resolve_rule_config", lambda *_: pytest.fail("frozen rules were reloaded"))
         with pytest.raises(pilot.PilotError, match="pilot_execution_disabled"):
             pilot.start(db, batch.id, batch.manifest_hash)
         pilot.start(db, batch.id, batch.manifest_hash, execution_enabled=True)
@@ -153,6 +155,7 @@ def test_pair_uses_one_ephemeral_body_and_only_pilot_results(store, monkeypatch)
         assert report["state"] == "complete" and report["scoreAverage"] == 100
         assert report["usage"]["totalTokens"] == 240
         assert report["counts"] == {"complete": 1, "registry_only": 1}
+        assert report["items"][0]["old"]["ruleConfigRef"] == "builtin"
         assert db.scalar(select(func.count(ReviewInstance.review_instance_id))) == 0
         assert db.scalar(select(func.count(RDPilotCall.sample_id))) == 2
         assert preflight == ["version", "version"]
