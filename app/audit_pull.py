@@ -160,7 +160,7 @@ def _ingest(db: Session, rows: list[dict], *, include_reads: bool = True, retain
 
 
 def _maybe_alarm(db: Session, settings: Settings, state: AuditState) -> None:
-    if getattr(settings, "metadata_only", False):
+    if getattr(settings, "metadata_only", False) or not settings.notify_enabled:
         return
     now_cst = datetime.now(CST)
     if now_cst.weekday() >= 5 or not (9 <= now_cst.hour < 18):

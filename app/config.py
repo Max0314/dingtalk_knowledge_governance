@@ -191,6 +191,9 @@ class Settings(BaseSettings):
     # 个人知识库不参与自动评审（2026-08-18 用户拍板）：等级取自库名前缀，
     # 与「知识库管理」页的 C/D/P/I 分类同一口径。留空则不排除任何等级。
     review_excluded_workspace_levels: str = "I"
+    # A bounded, isolated run uses its own flag. General review remains paused.
+    rd_pilot_execute: bool = False
+    rd_pilot_monthly_token_cap: int = Field(default=600000, ge=7000, le=2_000_000)
     # Union ids allowed to operate model configs and diagnostics when auth is
     # on. Empty denies everyone (fail closed); local dev with auth off is open.
     admin_union_ids: str = ""

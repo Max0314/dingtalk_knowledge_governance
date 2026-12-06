@@ -116,26 +116,44 @@ def _doc_text(data: bytes) -> str:
                 pass
 
 
-def _xlsx_text(data: bytes) -> str:
+def _xlsx_text(data: bytes, strict: bool = False) -> str:
     parts: list[str] = []
     remaining = MAX_OFFICE_XML_BYTES
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         names = set(archive.namelist())
+        shared = []
         if "xl/sharedStrings.xml" in names:
             xml = _read_office_member(archive, "xl/sharedStrings.xml", remaining)
             remaining -= len(xml)
             root = ElementTree.fromstring(xml)
-            for node in root.iter():
-                if node.tag.endswith("}t") and node.text:
-                    parts.append(node.text)
+            if strict:
+                shared = ["".join(n.text or "" for n in item.iter() if n.tag.endswith("}t")) for item in root]
+            else:
+                for node in root.iter():
+                    if node.tag.endswith("}t") and node.text:
+                        parts.append(node.text)
         for name in sorted(names):
             if name.startswith("xl/worksheets/sheet") and name.endswith(".xml"):
                 xml = _read_office_member(archive, name, remaining)
                 remaining -= len(xml)
                 root = ElementTree.fromstring(xml)
-                for node in root.iter():
-                    if node.tag.endswith("}t") and node.text:
-                        parts.append(node.text)
+                if strict:
+                    for row in (item for item in root.iter() if item.tag.endswith("}row")):
+                        cells = []
+                        for cell in row:
+                            if not cell.tag.endswith("}c"):
+                                continue
+                            value = "".join(n.text or "" for n in cell.iter() if n.tag.endswith(("}v", "}t")))
+                            if cell.get("t") == "s" and value:
+                                value = shared[int(value)]
+                            if value:
+                                cells.append(f'{cell.get("r", "")} {value}')
+                        if cells:
+                            parts.append(" | ".join(cells))
+                else:
+                    for node in root.iter():
+                        if node.tag.endswith("}t") and node.text:
+                            parts.append(node.text)
     return "\n".join(parts)
 
 
@@ -185,17 +203,22 @@ def _pptx_text(data: bytes) -> str:
     return "\n".join(parts)
 
 
-def _pdf_parse(data: bytes) -> str:
+def _pdf_parse(data: bytes, strict: bool = False) -> str:
     try:
         from pypdf import PdfReader
     except ImportError:
         return ""
     try:
         reader = PdfReader(io.BytesIO(data))
+        if strict and len(reader.pages) > 100:
+            return ""
         pages = []
         remaining = MAX_CHARS
         for page in reader.pages[:100]:
-            text = (page.extract_text() or "")[:remaining]
+            text = page.extract_text() or ""
+            if strict and (not text.strip() or len(text) >= remaining):
+                return ""
+            text = text[:remaining]
             pages.append(text)
             remaining -= len(text) + 1
             if remaining <= 0:
@@ -205,24 +228,24 @@ def _pdf_parse(data: bytes) -> str:
         return ""  # encrypted/corrupt/scanned PDFs are skipped by the body gate
 
 
-def _pdf_child(data: bytes, connection):
+def _pdf_child(data: bytes, connection, strict=False):
     try:
         if os.name == "posix":
             import resource
             resource.setrlimit(resource.RLIMIT_CPU, (15, 15))
             resource.setrlimit(resource.RLIMIT_AS, (384 * 1024 * 1024, 384 * 1024 * 1024))
-        connection.send(_pdf_parse(data)[:MAX_CHARS])
+        connection.send(_pdf_parse(data, strict)[:MAX_CHARS])
     except Exception:
         pass
     finally:
         connection.close()
 
 
-def _pdf_text(data: bytes) -> str:
+def _pdf_text(data: bytes, strict: bool = False) -> str:
     # Input bytes alone do not bound parser CPU/expansion. No body on disk.
     context = multiprocessing.get_context("spawn")
     receive, send = context.Pipe(duplex=False)
-    process = context.Process(target=_pdf_child, args=(data, send), daemon=True)
+    process = context.Process(target=_pdf_child, args=(data, send, strict), daemon=True)
     try:
         process.start()
         send.close()
@@ -267,12 +290,42 @@ def extract_text(extension: str, data: bytes) -> str:
     return text[:MAX_CHARS].strip()
 
 
-async def fetch_document_content(settings: Settings, doc: Document) -> tuple[str, str]:
+PILOT_EXTENSIONS = frozenset({"adoc", "docx", "xlsx", "pptx", "pdf", "txt", "md", "markdown", "csv"})
+
+
+def extract_complete_text(extension: str, data: bytes) -> str:
+    try:
+        if extension == "pdf":
+            text = _pdf_text(data, strict=True)
+        elif extension == "xlsx":
+            text = _xlsx_text(data, strict=True)
+        elif extension in ("docx", "pptx"):
+            text = (_docx_text if extension == "docx" else _pptx_text)(data)
+        elif extension in PILOT_EXTENSIONS - {"adoc"}:
+            if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+                text = data.decode("utf-16")
+            else:
+                try:
+                    text = data.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    text = data.decode("gb18030")
+            if "\x00" in text:
+                return ""
+        else:
+            return ""
+    except (ValueError, OSError, KeyError, IndexError, zipfile.BadZipFile, ElementTree.ParseError):
+        return ""
+    return text.strip() if len(text) < MAX_CHARS else ""
+
+
+async def fetch_document_content(settings: Settings, doc: Document, *, complete=False) -> tuple[str, str]:
     """Return (text, source). Source names the channel for the review record;
     the text itself is the caller's ephemeral copy and must not be persisted."""
     if getattr(settings, "metadata_only", False):
         return "", "metadata_only"
     extension = (doc.extension or "").lower()
+    if complete and extension not in PILOT_EXTENSIONS:
+        return "", "unsupported"
     if doc.is_folder:
         return "", "unsupported"
     if not settings.content_extract_enabled:
@@ -282,8 +335,8 @@ async def fetch_document_content(settings: Settings, doc: Document) -> tuple[str
         data = await client.export_native_document_docx(doc.node_id, settings.content_max_bytes)
         if not data:
             return "", "empty_download"
-        text = extract_text("docx", data)
-        return text, ("dingtalk_adoc_export" if text else "extract_empty")
+        text = (extract_complete_text if complete else extract_text)("docx", data)
+        return text, ("dingtalk_adoc_export" if text else "extract_incomplete" if complete else "extract_empty")
     if extension not in EXTRACTABLE_EXTENSIONS:
         return "", "unsupported"
     if not settings.wiki_storage_space_id:
@@ -299,5 +352,5 @@ async def fetch_document_content(settings: Settings, doc: Document) -> tuple[str
     )
     if not data:
         return "", "empty_download"
-    text = extract_text(extension, data)
-    return text, ("storage_download" if text else "extract_empty")
+    text = (extract_complete_text if complete else extract_text)(extension, data)
+    return text, ("storage_download" if text else "extract_incomplete" if complete else "extract_empty")

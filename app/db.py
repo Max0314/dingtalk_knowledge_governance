@@ -659,6 +659,7 @@ def init_db(max_attempts: int = 30, retry_delay: float = 2.0) -> None:
     cannot order startup; the MySQL server may be briefly unreachable while
     containers restart. Retrying here beats crash-looping the whole service.
     """
+    from . import rd_review_db  # noqa: F401  Register additive pilot tables before create_all.
     if get_settings().metadata_only or get_settings().bi_push_enabled:
         from .bi_projection import install_change_hooks
         install_change_hooks()

@@ -640,7 +640,7 @@ function restoreNavigation(){
 }
 window.addEventListener('hashchange',restoreNavigation);
 window.addEventListener('popstate',restoreNavigation);
-document.querySelectorAll('.nav').forEach(b=>b.onclick=()=>navigate(b.dataset.view));
+document.querySelectorAll('.nav[data-view]').forEach(b=>b.onclick=()=>navigate(b.dataset.view));
 document.querySelector('#menuBtn').onclick=()=>document.body.classList.toggle('sidebar-open');
 document.querySelector('#backdrop').onclick=()=>document.body.classList.remove('sidebar-open');
 (async()=>{const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),10000);

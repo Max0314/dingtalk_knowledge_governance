@@ -26,6 +26,7 @@
 | [bi_center 导出契约](bi-center-export-contract.md) | 本服务向 bi_center 提供数据的接口 | 以发布版本的契约测试和实现核对，不代替组织权威来源 |
 | [内网采集恢复与 BI 主动推送方案](bi-center-push-and-metadata-collection-plan.md) | 元数据采集、主动推送统计及 BI 看板更新的实施契约 | §17 为增量实现准则；部署结果以发布记录为准，AI 自动评审和通知继续暂停 |
 | [评分规则映射](scoring-standard-v1.1-mapping.md) | 评分标准和维度映射 | 文体/档位随不可变评审实例留痕；当前生产评审仍暂停 |
+| [研发七部门知识库文档评审实施方案](rd-document-review-plan.md) | 文体与扣分、同批人工对照、Token 预算与有界试评 | 首批 20 篇使用 NeoFlow Haiku。生产开关以发布验收为准 |
 | [增量口径设计](incremental-design.md) | 历史基线/实时增量及统计设计背景 | 核对当期代码、主基线与研发范围；不代表扫描已启用 |
 
 ## 历史规划（保留追溯，不作为现行部署方案）

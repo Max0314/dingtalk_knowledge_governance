@@ -1,0 +1,213 @@
+import asyncio
+from datetime import timedelta
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.orm import sessionmaker
+
+from app import auth, rd_review as pilot
+from app.config import Settings
+from app.content import MAX_CHARS, extract_complete_text
+from app.db import Base, Document, EmployeeOrgMonth, ModelConfig, ReviewInstance, Workspace, WorkspaceRole, utcnow
+from app.integrations import DingtalkClient, IntegrationError
+from app.main import app
+from app.rd_review_db import RDPilotCall, RDPilotSample
+from app.rd_review_model import Completion, HaikuConfig, NeoFlowHaiku, PilotModelError, Usage
+from app.rd_review_rubric import metadata_hint, score
+
+
+def assessment():
+    return [["met", "supported", 1] for _ in range(8)]
+
+
+@pytest.fixture()
+def store(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'pilot.db'}")
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine, autoflush=False)
+    monkeypatch.setattr(pilot, "SessionLocal", sessions)
+    now = utcnow()
+    document_day = (now - timedelta(minutes=2)).astimezone(pilot.CST)
+    with sessions() as db:
+        for month in {document_day.strftime("%Y-%m"), now.astimezone(pilot.CST).strftime("%Y-%m")}:
+            for n in range(7):
+                db.add(EmployeeOrgMonth(month=month, employee_key=f"synthetic-{n}", details_ready=True,
+                                        department_name=f"部门{n}", is_rd_system=True, directory_version="d1", policy_version="p1"))
+        for level in ("D", "I"):
+            db.add(Workspace(workspace_id=level, name=f"{level}-测试库", owner_department_name="部门0",
+                             is_active=True, metadata_confirmed_at=now))
+            db.add(Document(node_id=level, workspace_id=level, name="测试操作手册", extension="adoc",
+                            source_created_at=document_day.isoformat(), source_updated_at=document_day.isoformat(),
+                            uploader_key="synthetic-author"))
+        db.add(Document(node_id="D-registry", workspace_id="D", name="原始明细", extension="adoc",
+                        source_created_at=document_day.isoformat(), source_updated_at=document_day.isoformat()))
+        db.add(ModelConfig(name="synthetic", model_name="old-model", version="store-1", enabled=True,
+                           base_url="https://neoflow.neo-net.com/api/v1", api_key="synthetic-fixture"))
+        db.add_all(WorkspaceRole(workspace_id="D", employee_key=p, role="reviewer") for p in ("one", "two", "judge"))
+        db.commit()
+    yield sessions
+    engine.dispose()
+
+
+def draft(db, nodes=("D",), mode="recent"):
+    return pilot.make_draft(db, node_ids=list(nodes), model_id="anthropic/claude-haiku-example", token_cap=14000,
+                            attempt_cap=4, request_key="request-1", actor="synthetic-manager", sample_mode=mode)
+
+
+def approved(db, nodes=("D",), mode="recent"):
+    batch = draft(db, nodes, mode)
+    return pilot.approve(db, batch.id, batch.manifest_hash, "synthetic-manager", "approval-1")
+
+
+def test_genre_exceptions_critical_math_and_complete_extraction():
+    assert metadata_hint("接口协议", "研发资料") == "接口与数据契约"
+    assert metadata_hint("部署回滚方案", "已发布") == "部署变更与回滚"
+    assert metadata_hint("操作手册", "保密协议") == "合同法务"
+    assert not metadata_hint("草稿测试用例", "研发资料")
+    values = assessment()
+    values[3] = ["missing", "missing", 0]
+    result = score("部署变更与回滚", values, "missing", max_position=1)
+    assert result["score"] == 85 and result["suggestion"] == "manual_review"
+    with pytest.raises(ValueError):
+        score("操作手册", assessment(), "present", max_position=0)
+    assert extract_complete_text("txt", b"a" * MAX_CHARS) == ""
+    assert extract_complete_text("txt", "合成文本".encode()) == "合成文本"
+
+
+def test_recent_scope_approval_idempotency_and_frozen_version(store):
+    with store() as db:
+        items = pilot.recent_candidates(db, Settings(), limit=20)["items"]
+        assert [r["nodeId"] for r in items] == ["D"]
+        batch = draft(db)
+        assert draft(db).id == batch.id
+        with pytest.raises(pilot.PilotError, match="pilot_manifest_mismatch"):
+            pilot.approve(db, batch.id, "wrong", "manager", "test")
+        db.rollback()
+        db.get(Document, "D").name = "后来修改的操作手册"
+        db.commit()
+        with pytest.raises(pilot.PilotError, match="approved_document_changed"):
+            pilot.approve(db, batch.id, batch.manifest_hash, "manager", "test")
+
+
+def test_missing_haiku_in_catalog_blocks_before_any_generation():
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"data": [{"id": "openai/gpt-6-luna"}]})
+
+    async def check():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            model = NeoFlowHaiku(HaikuConfig("https://neoflow.neo-net.com/api/v1", "anthropic/haiku-example", "fixture"), client)
+            with pytest.raises(PilotModelError, match="haiku_not_in_application_catalog"):
+                await model.check_capability()
+
+    asyncio.run(check())
+    assert calls == ["/api/v1/models"]
+
+
+def test_pair_uses_one_ephemeral_body_and_only_pilot_results(store, monkeypatch):
+    import json
+
+    preflight, counted = [], []
+
+    async def upstream(*_):
+        preflight.append("version")
+
+    async def fetch(*_, complete):
+        assert complete
+        return "合成操作步骤", "synthetic"
+
+    class Model:
+        async def reserve_input(self, messages):
+            assert "合成操作步骤" in messages[1]["content"]
+            counted.append("count")
+            return 256
+
+        async def complete(self, messages):
+            assert len(counted) == 2
+            value = {"genre": "操作手册", "certainty": "high", "checks": assessment(), "critical": "present"}
+            value["score"] = 80
+            return Completion(json.dumps(value), "stop", Usage(100, 20, 120), "", 3)
+
+    monkeypatch.setattr(pilot, "_check_upstream", upstream)
+    monkeypatch.setattr(pilot, "fetch_document_content", fetch)
+    with store() as db:
+        batch = approved(db, ("D", "D-registry"), "comparison")
+        with pytest.raises(pilot.PilotError, match="pilot_execution_disabled"):
+            pilot.start(db, batch.id, batch.manifest_hash)
+        pilot.start(db, batch.id, batch.manifest_hash, execution_enabled=True)
+        batch_id = batch.id
+        claim = pilot._lease(db, batch_id)
+        with pytest.raises(pilot.PilotError, match="pilot_worker_already_running"):
+            pilot._lease(db, batch_id)
+    asyncio.run(pilot.run_one(batch_id, *claim, Model(), Settings()))
+    with store() as db:
+        claim = pilot._lease(db, batch_id)
+    asyncio.run(pilot.run_one(batch_id, *claim, Model(), Settings()))
+    with store() as db:
+        assert pilot._lease(db, batch_id) is None
+        report = pilot.report(db, batch_id)
+        assert report["state"] == "complete" and report["scoreAverage"] == 100
+        assert report["usage"]["totalTokens"] == 240
+        assert report["counts"] == {"complete": 1, "registry_only": 1}
+        assert db.scalar(select(func.count(ReviewInstance.review_instance_id))) == 0
+        assert db.scalar(select(func.count(RDPilotCall.sample_id))) == 2
+        assert preflight == ["version", "version"]
+
+
+def test_uncertain_charges_stop_resume_and_never_retry(store, monkeypatch):
+    async def upstream(*_):
+        return None
+
+    async def fetch(*_, **__):
+        return "合成演练内容", "synthetic"
+
+    class Model:
+        async def reserve_input(self, messages):
+            return 256
+
+        async def complete(self, messages):
+            raise PilotModelError("model_transport_failed", billed_unknown=True)
+
+    monkeypatch.setattr(pilot, "_check_upstream", upstream)
+    monkeypatch.setattr(pilot, "fetch_document_content", fetch)
+    with store() as db:
+        batch = approved(db)
+        pilot.start(db, batch.id, batch.manifest_hash, execution_enabled=True)
+        batch_id, manifest = batch.id, batch.manifest_hash
+        claim = pilot._lease(db, batch_id)
+    asyncio.run(pilot.run_one(batch_id, *claim, Model(), Settings()))
+    with store() as db:
+        state = pilot.report(db, batch_id)
+        assert state["state"] == "paused" and state["usage"]["attempts"] == 1
+        assert state["usage"]["unsettledTokens"] == 1256
+        with pytest.raises(pilot.PilotError, match="pilot_usage_unreconciled"):
+            pilot.start(db, batch_id, manifest, execution_enabled=True)
+
+
+def test_human_double_blind_independent_result(store):
+    with store() as db:
+        batch = approved(db)
+        sample = db.scalar(select(RDPilotSample).where(RDPilotSample.batch_id == batch.id))
+        pilot.assign(db, batch.id, sample.id, ["one", "two"], "judge")
+        with pytest.raises(pilot.PilotError, match="not_assigned"):
+            pilot.submit_assessment(db, batch.id, sample.id, "other", sample.node_version, "操作手册", assessment(), "present")
+        db.rollback()
+        pilot.submit_assessment(db, batch.id, sample.id, "one", sample.node_version, "操作手册", assessment(), "present")
+        assert pilot.reference(db, sample) == (None, False)
+        pilot.submit_assessment(db, batch.id, sample.id, "two", sample.node_version, "操作手册", assessment(), "missing")
+        assert pilot.reference(db, sample) == (None, True)
+        pilot.submit_assessment(db, batch.id, sample.id, "judge", sample.node_version, "操作手册", assessment(), "present", adjudicate=True)
+        assert pilot.reference(db, sample)[0]["score"] == 100
+
+
+def test_metadata_read_routes_auth_and_manual_notification_closed(monkeypatch):
+    monkeypatch.setattr(auth, "get_settings", lambda: Settings(auth_enabled=True))
+    client = TestClient(app)
+    assert client.get("/api/v1/review-pilots").status_code == 401
+    assert client.get("/review-pilots.html").status_code == 200
+    with pytest.raises(IntegrationError, match="消息通知已关闭"):
+        asyncio.run(DingtalkClient(Settings(notify_enabled=False)).send_robot_markdown(["test"], "test", "test"))

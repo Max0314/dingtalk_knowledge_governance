@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>评审试点 · 钉钉知识库治理</title>
+  <link rel="stylesheet" href="styles.css?v=20261204-explorer6">
+  <style>
+    .pilot-page{max-width:1280px;margin:auto;padding:clamp(14px,4vw,38px)}
+    .pilot-header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:20px}
+    .pilot-header h1{margin:6px 0}.pilot-header a{color:#2158b1}.pilot-metrics{margin:18px 0}
+    .pilot-metric{font-size:1.55rem;font-weight:700;display:block;margin-top:4px}.pilot-doc{max-width:340px;overflow-wrap:anywhere}
+    .pilot-form{display:grid;gap:10px}.pilot-checks{display:grid;gap:8px;max-width:740px}
+    .pilot-check{display:grid;grid-template-columns:minmax(180px,1fr) minmax(92px,120px) 100px;align-items:center;gap:8px}
+    .pilot-table{margin-top:16px}.pilot-table td,.pilot-table th{white-space:normal}
+    @media(max-width:560px){.pilot-check{grid-template-columns:1fr 86px 66px}.pilot-check>*{min-width:0}.pilot-doc{min-width:160px}}
+  </style>
+</head>
+<body>
+  <main class="pilot-page">
+    <header class="pilot-header">
+      <div><a href="./#/reviews">返回历史评审</a><h1>评审试点</h1><p class="hint">研发七部门</p></div>
+      <div class="controls"><label for="batch">评审批次</label><select class="input" id="batch"></select><button class="secondary" id="refresh">刷新</button></div>
+    </header>
+    <p id="status" class="hint" role="status">正在读取试点评审…</p>
+    <div id="results"></div>
+  </main>
+  <script src="review-pilots.js?v=20261204-rd-review1"></script>
+</body>
+</html>

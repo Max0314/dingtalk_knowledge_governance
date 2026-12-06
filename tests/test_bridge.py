@@ -271,7 +271,7 @@ def test_audit_alarm_reserves_dedupe_slot_before_send(monkeypatch):
     monkeypatch.setattr(audit_pull.time, "time", now_cst.timestamp)
     monkeypatch.setattr(audit_pull, "utcnow", lambda: now_utc)
     monkeypatch.setattr(audit_pull, "DingtalkClient", FakeClient)
-    settings = get_settings().model_copy(update={"audit_alert_user_id": "operator"})
+    settings = get_settings().model_copy(update={"audit_alert_user_id": "operator", "notify_enabled": True})
 
     audit_pull._maybe_alarm(FakeDb(), settings, state)
 

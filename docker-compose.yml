@@ -76,6 +76,36 @@ services:
       driver: json-file
       options: {max-size: "10m", max-file: "3"}
 
+  review-pilot:
+    profiles: ["review-pilot"]
+    build:
+      context: .
+      args: {VCS_REF: "${KG_RELEASE_SHA:-development}"}
+    command: ["python", "-m", "app.rd_review_cli", "preview"]
+    env_file: .env
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      KG_METADATA_ONLY: "true"
+      KG_RD_PILOT_EXECUTE: "false"
+      KG_REVIEW_ENABLED: "false"
+      KG_CONTENT_EXTRACT_ENABLED: "false"
+      KG_MODEL_ALLOW_CONTENT_TRANSFER: "false"
+      KG_NOTIFY_ENABLED: "false"
+      KG_NOTIFY_ON_PASS: "false"
+      KG_AUDIT_ALERT_USER_ID: ""
+      KG_STREAM_ENABLED: "false"
+      KG_DINGTALK_RATE_DIR: /run/kg-dingtalk-rate
+    volumes:
+      - ${KG_DINGTALK_RATE_HOST_DIR:-./runtime/dingtalk-rate}:/run/kg-dingtalk-rate
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    mem_limit: 768m
+    cpus: 1.0
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
   watcher:
     profiles: ["background"]
     build:

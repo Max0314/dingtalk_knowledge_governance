@@ -1436,6 +1436,10 @@ def index(request: Request):
     return _static_response(request, ROOT / "static" / "index.html")
 
 
+# The pilot API is authenticated and never serves or receives document text.
+from .rd_review_routes import router as rd_review_router  # noqa: E402
+app.include_router(rd_review_router)
+
 # Install only after route registration; auth/mutation/config routes are never cached.
 from . import read_cache  # noqa: E402
 read_cache.install(app)

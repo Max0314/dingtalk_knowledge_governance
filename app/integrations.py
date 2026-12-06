@@ -124,6 +124,8 @@ class DingtalkClient:
         """One-to-one robot push. Requires the robot capability plus its send scope."""
         if getattr(self.settings, "metadata_only", False):
             raise IntegrationError("notification_paused", "元数据采集模式不发送消息。", 423)
+        if not getattr(self.settings, "notify_enabled", False):
+            raise IntegrationError("notification_disabled", "消息通知已关闭。", 423)
         if not user_ids:
             raise IntegrationError("dingtalk_no_recipient", "缺少接收人 userId。", 400)
         robot_code = self.settings.robot_code or self.settings.dingtalk_app_key
