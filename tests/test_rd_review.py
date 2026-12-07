@@ -91,6 +91,20 @@ def test_recent_scope_approval_idempotency_and_frozen_version(store):
             pilot.approve(db, batch.id, batch.manifest_hash, "manager", "test")
 
 
+def test_recent_candidates_advance_across_filtered_pages(store):
+    with store() as db:
+        doc = db.get(Document, "D")
+        newest = (utcnow() - timedelta(minutes=1)).astimezone(pilot.CST).isoformat()
+        db.add_all(Document(node_id=f"synthetic-ignored-{i:03d}", workspace_id=doc.workspace_id,
+                            name="无明确用途", extension="adoc", source_created_at=newest, source_updated_at=newest)
+                   for i in range(80))
+        db.commit()
+        result = pilot.recent_candidates(db, Settings(), limit=1)
+        assert [item["nodeId"] for item in result["items"]] == ["D"]
+        assert result["checked"] > 75
+        assert pilot.recent_candidates(db, Settings(), limit=1, before=result["before"])["items"] == []
+
+
 def test_missing_haiku_in_catalog_blocks_before_any_generation():
     calls = []
 

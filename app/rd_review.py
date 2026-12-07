@@ -7,7 +7,7 @@ import re
 import uuid
 
 import httpx
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, false, func, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from .bi_snapshot import CST, local_day
@@ -119,24 +119,30 @@ def recent_candidates(db, settings, *, limit=20, before=None, exclude=(), tiers=
     checked = 0
     excluded = set(exclude)
     while workspaces and checked < 600:
-        stmt = (select(Document).where(Document.is_folder.is_(False), Document.is_deleted.is_(False),
-                                      Document.source_created_at >= floor, Document.source_created_at < day_fence,
-                                      Document.workspace_id.in_(workspaces))
+        stmt = (select(Document.source_created_at, Document.node_id)
+                .where(Document.is_folder == false(), Document.is_deleted == false(),
+                       Document.source_created_at >= floor, Document.source_created_at < day_fence,
+                       Document.workspace_id.in_(workspaces))
                 .order_by(Document.source_created_at.desc(), Document.node_id.desc()).limit(75))
         if before:
             stamp, key = before
             stmt = stmt.where(or_(Document.source_created_at < stamp, and_(Document.source_created_at == stamp, Document.node_id < key)))
-        # Planning remains bounded in production even if the optimizer changes its plan.
-        stmt = stmt.prefix_with("/*+ MAX_EXECUTION_TIME(2500) */", dialect="mysql")
-        page = list(db.scalars(stmt))
+        # The same existing index covers the workspace predicate and cursor.
+        # Fetch full metadata by primary key only after the bounded page is selected.
+        stmt = (stmt.with_hint(Document, "FORCE INDEX (ix_documents_current_cover)", dialect_name="mysql")
+                .prefix_with("/*+ MAX_EXECUTION_TIME(2500) */", dialect="mysql"))
+        page = db.execute(stmt).all()
         if not page:
             break
-        for doc in page:
+        documents = {doc.node_id: doc for doc in db.scalars(select(Document).where(
+            Document.node_id.in_([node_id for _, node_id in page if node_id not in excluded])))}
+        for stamp, node_id in page:
             checked += 1
-            before = (doc.source_created_at, doc.node_id)
-            if doc.node_id in excluded:
+            before = (stamp, node_id)
+            doc = documents.get(node_id)
+            if doc is None:
                 continue
-            item = inspect_candidate(doc, workspaces[doc.workspace_id], members, settings)
+            item = inspect_candidate(doc, workspaces.get(doc.workspace_id), members, settings)
             if item and item["tier"] in tiers:
                 found.append(item)
                 if len(found) >= limit:
