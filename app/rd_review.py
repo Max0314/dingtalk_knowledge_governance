@@ -17,7 +17,7 @@ from .db import Document, EmployeeOrgMonth, SessionLocal, Workspace, WorkspaceRo
 from .fileclass import classify
 from .integrations import DingtalkClient, IntegrationError, resolve_model_key
 from .rd_review_db import RDPilotAssessment, RDPilotBatch, RDPilotCall, RDPilotControl, RDPilotProbe, RDPilotResult, RDPilotSample
-from .rd_review_model import MAX_OUTPUT_TOKENS, HaikuConfig, NeoFlowHaiku, PilotModelError, evaluate, make_prompts
+from .rd_review_model import MAX_OUTPUT_TOKENS, PROVIDER_COUNT, HaikuConfig, NeoFlowHaiku, PilotModelError, evaluate, make_prompts
 from .rd_review_rubric import RUBRICS, VERSION, metadata_hint, score
 from .scoring import effective_config
 from .service import active_model, is_robot_uploader, resolve_rule_config, workspace_level, workspace_name_is_ignored
@@ -541,7 +541,8 @@ async def probe(model_id, settings=None):
                     record.state, record.usage = "failed", {"code": exc.code}
                 db.commit()
             raise
-        counted = {"inputTokens": usage.input_tokens, "outputTokens": usage.output_tokens, "totalTokens": usage.total_tokens}
+        counted = {"inputTokens": usage.input_tokens, "outputTokens": usage.output_tokens,
+                   "totalTokens": usage.total_tokens, "inputMeter": model.input_meter}
         with SessionLocal() as db:
             record = db.get(RDPilotProbe, (model_id, ref), with_for_update=True)
             record.state, record.usage = "verified", counted
@@ -558,8 +559,9 @@ async def run(batch_id, manifest, settings=None):
         if not verified or verified.state != "verified" or _aware(verified.checked_at) <= utcnow() - timedelta(days=1):
             raise PilotError("haiku_synthetic_preflight_required", 423)
         catalogue_hash = verified.catalogue_hash
+        input_meter = (verified.usage or {}).get("inputMeter", PROVIDER_COUNT)
     async with httpx.AsyncClient(timeout=60, trust_env=False, verify=True, follow_redirects=False) as http:
-        model = NeoFlowHaiku(config, http)
+        model = NeoFlowHaiku(config, http, input_meter=input_meter)
         if digest(await model.catalogue_row()) != catalogue_hash:
             raise PilotError("pilot_model_catalog_changed")
         with SessionLocal() as db:

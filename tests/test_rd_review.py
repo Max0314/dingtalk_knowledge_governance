@@ -14,7 +14,7 @@ from app.db import Base, Document, EmployeeOrgMonth, ModelConfig, ReviewInstance
 from app.integrations import DingtalkClient, IntegrationError
 from app.main import app
 from app.rd_review_db import RDPilotCall, RDPilotSample
-from app.rd_review_model import Completion, HaikuConfig, NeoFlowHaiku, PilotModelError, Usage
+from app.rd_review_model import Completion, HAIKU_55, HaikuConfig, NeoFlowHaiku, PilotModelError, UTF8_ESTIMATE, Usage
 from app.rd_review_rubric import metadata_hint, score
 
 
@@ -120,6 +120,44 @@ def test_missing_haiku_in_catalog_blocks_before_any_generation():
 
     asyncio.run(check())
     assert calls == ["/api/v1/models"]
+
+
+@pytest.mark.parametrize("http_status", [404, 429])
+def test_haiku_55_uses_local_reservation_only_if_count_endpoint_is_unsupported(http_status):
+    import json
+
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.path)
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": HAIKU_55}]})
+        if request.url.path.endswith("/count_tokens"):
+            return httpx.Response(http_status)
+        assert json.loads(request.content)["max_tokens"] == 8
+        return httpx.Response(200, json={"usage": {"prompt_tokens": 2048, "completion_tokens": 8, "total_tokens": 2056},
+                                         "choices": [{"finish_reason": "length", "message": {"content": "1 2 3"}}]})
+
+    async def check():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle), trust_env=False, verify=False) as client:
+            config = HaikuConfig("https://neoflow.neo-net.com/api/v1", HAIKU_55, "fixture")
+            model = NeoFlowHaiku(config, client)
+            if http_status == 429:
+                with pytest.raises(PilotModelError, match="model_rate_limited"):
+                    await model.check_capability()
+                return
+            _, usage = await model.check_capability()
+            assert model.input_meter == UTF8_ESTIMATE and usage.total_tokens == 2056
+            run_model = NeoFlowHaiku(config, client, input_meter=model.input_meter)
+            assert await run_model.reserve_input([{"content": "短文"}]) > 6
+            with pytest.raises(PilotModelError, match="input_over_limit"):
+                await run_model.reserve_input([{"content": "长" * 2000}])
+
+    asyncio.run(check())
+    expected = ["/api/v1/models", "/api/v1/messages/count_tokens"]
+    if http_status == 404:
+        expected.append("/api/v1/chat/completions")
+    assert calls == expected
 
 
 def test_pair_uses_one_ephemeral_body_and_only_pilot_results(store, monkeypatch):

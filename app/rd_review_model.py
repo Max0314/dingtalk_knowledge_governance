@@ -16,6 +16,9 @@ from .scoring import score_document
 
 
 NEOFLOW_HOSTS = frozenset({"neoflow.neo-net.com", "neoflow-cn.neo-net.com"})
+HAIKU_55 = "anthropic/claude-haiku-5.5"
+PROVIDER_COUNT = "provider_count"
+UTF8_ESTIMATE = "utf8_estimate_v1"
 MAX_INPUT_TOKENS = 6000
 MAX_OUTPUT_TOKENS = 1000
 MAX_CALL_TOKENS = MAX_INPUT_TOKENS + MAX_OUTPUT_TOKENS
@@ -86,9 +89,12 @@ def completion_usage(data) -> Usage:
 
 
 class NeoFlowHaiku:
-    def __init__(self, config: HaikuConfig, client: httpx.AsyncClient):
+    def __init__(self, config: HaikuConfig, client: httpx.AsyncClient, *, input_meter=PROVIDER_COUNT):
+        if input_meter != PROVIDER_COUNT and not (input_meter == UTF8_ESTIMATE and config.model_id == HAIKU_55):
+            raise PilotModelError("input_meter_unverified")
         self.config = config
         self.client = client
+        self.input_meter = input_meter
 
     async def _request(self, method, route, *, payload=None, generation=False):
         headers = {"Authorization": f"Bearer {self.config.key}"}
@@ -105,6 +111,8 @@ class NeoFlowHaiku:
             seconds = response.headers.get("Retry-After", "")
             raise PilotModelError("model_rate_limited", billed_unknown=generation,
                                   retry_after=min(3600, int(seconds)) if seconds.isdecimal() and len(seconds) <= 5 else 60)
+        if route == "/messages/count_tokens" and response.status_code in {404, 405, 501}:
+            raise PilotModelError("token_count_unsupported")
         if not response.is_success:
             raise PilotModelError("model_generation_rejected" if generation else "token_count_unavailable",
                                   billed_unknown=generation)
@@ -128,16 +136,19 @@ class NeoFlowHaiku:
         return {field: row.get(field) for field in ("id", "version", "created", "owned_by")}
 
     async def reserve_input(self, messages) -> int:
-        system, user = messages
-        data = await self._request("POST", "/messages/count_tokens", payload={
-            "model": self.config.model_id, "system": system["content"], "messages": [user],
-        })
-        count = _count(data.get("input_tokens"))
-        if not count:
-            raise PilotModelError("token_count_unavailable")
-        # Native token count is an estimate. Leave room for the gateway's
-        # chat template and shut off sends if measured usage beats the reservation.
-        reserved = count + max(256, math.ceil(count / 10))
+        if self.input_meter == UTF8_ESTIMATE:
+            # Reserve one token per UTF-8 byte plus room for the gateway chat template.
+            # This estimate is checked against the measured usage on every request.
+            reserved = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) + 512
+        else:
+            system, user = messages
+            data = await self._request("POST", "/messages/count_tokens", payload={
+                "model": self.config.model_id, "system": system["content"], "messages": [user],
+            })
+            count = _count(data.get("input_tokens"))
+            if not count:
+                raise PilotModelError("token_count_unavailable")
+            reserved = count + max(256, math.ceil(count / 10))
         if reserved > MAX_INPUT_TOKENS:
             raise PilotModelError("input_over_limit")
         return reserved
@@ -164,7 +175,15 @@ class NeoFlowHaiku:
         catalogue = await self.catalogue_row()
         messages = [dict(role="system", content="这是合成测试。"),
                     dict(role="user", content="请输出连续编号和数字，不要在列出 100 个数字前停止。")]
-        reserved = await self.reserve_input(messages)
+        try:
+            reserved = await self.reserve_input(messages)
+        except PilotModelError as exc:
+            if exc.code != "token_count_unsupported" or self.config.model_id != HAIKU_55:
+                raise
+            # Fill most of the reservation with mixed synthetic material to exercise the estimate.
+            messages[0]["content"] += "\n合成样例 代码编号 Test-A7_123: 雪🙂 café é /[]{}" * 82
+            self.input_meter = UTF8_ESTIMATE
+            reserved = await self.reserve_input(messages)
         completion = await self.complete(messages, max_tokens=8)
         if (completion.finish_reason != "length" or completion.usage.output_tokens != 8
                 or completion.usage.input_tokens > reserved or completion.usage.total_tokens > reserved + 8):
