@@ -412,7 +412,7 @@ async def _check_upstream(client, doc, operator):
         raise PilotError("approved_document_changed")
 
 
-async def run_one(batch_id, sample_id, lease, model, settings):
+async def run_one(batch_id, sample_id, lease, model, settings, *, current_content=False):
     try:
         with SessionLocal() as db:
             sample = _leased_sample(db, sample_id, lease)
@@ -425,14 +425,16 @@ async def run_one(batch_id, sample_id, lease, model, settings):
             rule_ref = sample.old_rule_ref
             file_class = doc.file_class or classify(doc.extension)
             db.expunge(doc)
-        dingtalk = DingtalkClient(settings)
-        await _check_upstream(dingtalk, doc, settings.dingtalk_sync_operator_id)
+        if not current_content:
+            dingtalk = DingtalkClient(settings)
+            await _check_upstream(dingtalk, doc, settings.dingtalk_sync_operator_id)
         content, source = await fetch_document_content(settings, doc, complete=True)
         if not content:
             raise PilotError(source)
         if SECRET_PATTERN.search(content):
             raise PilotError("restricted_content_detected")
-        await _check_upstream(dingtalk, doc, settings.dingtalk_sync_operator_id)
+        if not current_content:
+            await _check_upstream(dingtalk, doc, settings.dingtalk_sync_operator_id)
         fingerprint = sha256(content.encode()).hexdigest()
         prompts, positions = make_prompts(content, doc.name, file_class, hint)
         with SessionLocal() as db:
@@ -467,6 +469,8 @@ async def run_one(batch_id, sample_id, lease, model, settings):
                 details = {"status": str(exc) if str(exc) in {"model_output_incomplete", "model_result_invalid"} else "model_result_invalid"}
             if variant == "old":
                 details["ruleConfigRef"] = rule_ref
+            if current_content:
+                details["sourceMode"] = "current"
             with SessionLocal() as db:
                 if not _complete_call(db, batch_id, sample_id, lease, variant, attempt, completion, details):
                     _finish(db, batch_id, sample_id, lease, "failed", "token_reservation_exceeded", pause=True)
@@ -550,7 +554,7 @@ async def probe(model_id, settings=None):
         return counted
 
 
-async def run(batch_id, manifest, settings=None):
+async def run(batch_id, manifest, settings=None, *, current_content=False):
     settings = worker_settings(settings or get_settings())
     with SessionLocal() as db:
         batch = _batch(db, batch_id)
@@ -571,7 +575,7 @@ async def run(batch_id, manifest, settings=None):
                 claimed = _lease(db, batch_id)
             if not claimed:
                 break
-            await run_one(batch_id, *claimed, model, settings)
+            await run_one(batch_id, *claimed, model, settings, current_content=current_content)
 
 
 def report(db, batch_id):

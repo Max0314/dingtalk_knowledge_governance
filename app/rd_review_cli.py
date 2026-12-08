@@ -34,6 +34,8 @@ def arguments():
             command.add_argument("--manifest", required=True)
         if name == "approve":
             command.add_argument("--approval-ref", required=True)
+        if name == "run":
+            command.add_argument("--current-content", action="store_true")
     return parser.parse_args()
 
 
@@ -48,7 +50,8 @@ def safe_report(db, batch_id):
                         {"old": (row["old"] or {}).get("score"), "new": (row["new"] or {}).get("score"),
                          "genre": (row["new"] or {}).get("genre", row["genreHint"]),
                          "suggestion": (row["new"] or {}).get("suggestion"),
-                         "newStatus": (row["new"] or {}).get("status")} for row in items]
+                         "newStatus": (row["new"] or {}).get("status"),
+                         "sourceMode": (row["new"] or row["old"] or {}).get("sourceMode")} for row in items]
     return report
 
 
@@ -57,7 +60,7 @@ def execute(args):
     if args.operation == "probe":
         return asyncio.run(pilot.probe(args.model, settings))
     if args.operation == "run":
-        asyncio.run(pilot.run(args.batch, args.manifest, settings))
+        asyncio.run(pilot.run(args.batch, args.manifest, settings, current_content=args.current_content))
         with SessionLocal() as db:
             return safe_report(db, args.batch)
     with SessionLocal() as db:

@@ -160,16 +160,18 @@ def test_haiku_55_uses_local_reservation_only_if_count_endpoint_is_unsupported(h
     assert calls == expected
 
 
-def test_pair_uses_one_ephemeral_body_and_only_pilot_results(store, monkeypatch):
+@pytest.mark.parametrize("current_content", [False, True])
+def test_pair_uses_one_ephemeral_body_and_only_pilot_results(store, monkeypatch, current_content):
     import json
 
-    preflight, counted = [], []
+    preflight, counted, downloads = [], [], []
 
     async def upstream(*_):
         preflight.append("version")
 
     async def fetch(*_, complete):
         assert complete
+        downloads.append("body")
         return "合成操作步骤", "synthetic"
 
     class Model:
@@ -197,7 +199,7 @@ def test_pair_uses_one_ephemeral_body_and_only_pilot_results(store, monkeypatch)
         claim = pilot._lease(db, batch_id)
         with pytest.raises(pilot.PilotError, match="pilot_worker_already_running"):
             pilot._lease(db, batch_id)
-    asyncio.run(pilot.run_one(batch_id, *claim, Model(), Settings()))
+    asyncio.run(pilot.run_one(batch_id, *claim, Model(), Settings(), current_content=current_content))
     with store() as db:
         claim = pilot._lease(db, batch_id)
     asyncio.run(pilot.run_one(batch_id, *claim, Model(), Settings()))
@@ -210,7 +212,9 @@ def test_pair_uses_one_ephemeral_body_and_only_pilot_results(store, monkeypatch)
         assert report["items"][0]["old"]["ruleConfigRef"] == "builtin"
         assert db.scalar(select(func.count(ReviewInstance.review_instance_id))) == 0
         assert db.scalar(select(func.count(RDPilotCall.sample_id))) == 2
-        assert preflight == ["version", "version"]
+        assert preflight == ([] if current_content else ["version", "version"])
+        assert downloads == ["body"]
+        assert report["items"][0]["new"].get("sourceMode") == ("current" if current_content else None)
 
 
 def test_uncertain_charges_stop_resume_and_never_retry(store, monkeypatch):
