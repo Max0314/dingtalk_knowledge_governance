@@ -242,9 +242,11 @@ def test_new_rule_preserves_conflicts_and_marks_unverified_critical():
     generic = grade({"genre": "未收录文体", "checks": assessment()}, hint="")
     assert generic["score"] == 100 and generic["genre"] == "其他工程知识" and generic["genreSource"] == "general"
     assert generic["critical"] == "unverified" and generic["suggestion"] == "manual_review"
+    numeric_strings = grade({"checks": [["partial", "incomplete", "1"]] * 8, "critical": "present"})
+    assert numeric_strings["score"] == 50 and numeric_strings["checks"][0][2] == 1
     incomplete = grade({"checks": assessment()}, finish="length")
     assert incomplete["status"] == "basic_compliance_only" and incomplete["fallbackReason"] == "model_output_incomplete"
-    invalid = grade({"checks": [["met", "supported", 2]] * 8})
+    invalid = grade({"checks": [["met", "supported", "2"]] * 8})
     assert invalid["status"] == "basic_compliance_only" and invalid["fallbackReason"] == "invalid_check_results"
 
 

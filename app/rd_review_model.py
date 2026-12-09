@@ -241,6 +241,16 @@ def _basic_compliance(name, content, file_class, rule_config, genre, genre_sourc
             "genreSource": genre_source, "tier": rubric.RUBRICS[genre].tier, "fallbackReason": reason}
 
 
+def _normalize_check_positions(checks):
+    normalized = []
+    for check in checks:
+        if (isinstance(check, list) and len(check) == 3
+                and isinstance(check[2], str) and re.fullmatch(r"[0-9]{1,8}", check[2])):
+            check = [check[0], check[1], int(check[2])]
+        normalized.append(check)
+    return normalized
+
+
 def _evaluate_new(result, *, name, content, file_class, rule_config, genre_hint, positions):
     genre = genre_hint if genre_hint in rubric.RUBRICS else GENERIC_GENRE
     source = "approved" if genre_hint in rubric.RUBRICS else "general"
@@ -269,7 +279,8 @@ def _evaluate_new(result, *, name, content, file_class, rule_config, genre_hint,
                 critical = data.get("critical")
                 verified = isinstance(critical, str) and critical in rubric.CRITICAL_STATES
                 try:
-                    scored = rubric.score(genre, checks, critical if verified else "not_applicable", max_position=positions)
+                    scored = rubric.score(genre, _normalize_check_positions(checks),
+                                          critical if verified else "not_applicable", max_position=positions)
                 except ValueError:
                     error = "invalid_check_results"
                 else:
