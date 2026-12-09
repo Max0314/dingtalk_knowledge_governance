@@ -14,7 +14,7 @@ from app.db import Base, Document, EmployeeOrgMonth, ModelConfig, ReviewInstance
 from app.integrations import DingtalkClient, IntegrationError
 from app.main import app
 from app.rd_review_db import RDPilotCall, RDPilotSample
-from app.rd_review_model import Completion, HAIKU_55, HaikuConfig, NeoFlowHaiku, PilotModelError, UTF8_ESTIMATE, Usage
+from app.rd_review_model import Completion, HAIKU_55, HaikuConfig, NeoFlowHaiku, PilotModelError, UTF8_ESTIMATE, Usage, evaluate
 from app.rd_review_rubric import metadata_hint, score
 
 
@@ -160,8 +160,8 @@ def test_haiku_55_uses_local_reservation_only_if_count_endpoint_is_unsupported(h
     assert calls == expected
 
 
-@pytest.mark.parametrize("current_content", [False, True])
-def test_pair_uses_one_ephemeral_body_and_only_pilot_results(store, monkeypatch, current_content):
+@pytest.mark.parametrize(("current_content", "valid_checks"), [(False, True), (True, True), (True, False)])
+def test_pair_uses_one_ephemeral_body_and_only_pilot_results(store, monkeypatch, current_content, valid_checks):
     import json
 
     preflight, counted, downloads = [], [], []
@@ -180,10 +180,11 @@ def test_pair_uses_one_ephemeral_body_and_only_pilot_results(store, monkeypatch,
             counted.append("count")
             return 256
 
-        async def complete(self, messages):
+        async def complete(self, messages, *, structured):
             assert len(counted) == 2
-            value = {"genre": "操作手册", "certainty": "high", "checks": assessment(), "critical": "present"}
-            value["score"] = 80
+            value = {"checks": assessment(), "critical": "present"} if valid_checks else {}
+            if not structured:
+                value = {"genre": "操作手册", "score": 80}
             return Completion(json.dumps(value), "stop", Usage(100, 20, 120), "", 3)
 
     monkeypatch.setattr(pilot, "_check_upstream", upstream)
@@ -206,7 +207,10 @@ def test_pair_uses_one_ephemeral_body_and_only_pilot_results(store, monkeypatch,
     with store() as db:
         assert pilot._lease(db, batch_id) is None
         report = pilot.report(db, batch_id)
-        assert report["state"] == "complete" and report["scoreAverage"] == 100
+        assert report["state"] == "complete"
+        assert report["scoreAverage"] == (100 if valid_checks else None)
+        assert report["scored"] == int(valid_checks)
+        assert report["comparison"]["pairedModelScores"] == int(valid_checks)
         assert report["usage"]["totalTokens"] == 240
         assert report["counts"] == {"complete": 1, "registry_only": 1}
         assert report["items"][0]["old"]["ruleConfigRef"] == "builtin"
@@ -214,7 +218,53 @@ def test_pair_uses_one_ephemeral_body_and_only_pilot_results(store, monkeypatch,
         assert db.scalar(select(func.count(RDPilotCall.sample_id))) == 2
         assert preflight == ([] if current_content else ["version", "version"])
         assert downloads == ["body"]
-        assert report["items"][0]["new"].get("sourceMode") == ("current" if current_content else None)
+        new = report["items"][0]["new"]
+        assert new.get("sourceMode") == ("current" if current_content else None)
+        if valid_checks:
+            assert new["genreSource"] == "approved"
+        else:
+            assert new["status"] == "basic_compliance_only" and isinstance(new["basicScore"], int)
+            assert new["fallbackReason"] == "missing_check_results" and "score" not in new
+
+
+def test_new_rule_preserves_conflicts_and_marks_unverified_critical():
+    import json
+
+    def grade(payload, hint="操作手册", finish="stop"):
+        return evaluate("new", Completion(json.dumps(payload), finish, Usage(100, 20, 120), "", 3),
+                        name="合成操作手册", content="合成操作步骤", file_class="text", rule_config={},
+                        genre_hint=hint, positions=1)
+
+    mismatch = grade({"genre": "管理制度", "checks": assessment()})
+    assert mismatch["status"] == "classification_pending" and mismatch["genre"] == "规范制度"
+    registry = grade({"genre": "参考资料", "checks": assessment()})
+    assert registry["status"] == "classification_pending" and registry["tier"] == "D"
+    generic = grade({"genre": "未收录文体", "checks": assessment()}, hint="")
+    assert generic["score"] == 100 and generic["genre"] == "其他工程知识" and generic["genreSource"] == "general"
+    assert generic["critical"] == "unverified" and generic["suggestion"] == "manual_review"
+    incomplete = grade({"checks": assessment()}, finish="length")
+    assert incomplete["status"] == "basic_compliance_only" and incomplete["fallbackReason"] == "model_output_incomplete"
+    invalid = grade({"checks": [["met", "supported", 2]] * 8})
+    assert invalid["status"] == "basic_compliance_only" and invalid["fallbackReason"] == "invalid_check_results"
+
+
+def test_new_haiku_review_preserves_budget_and_requests_json_without_reasoning():
+    import json
+
+    def handle(request):
+        body = json.loads(request.content)
+        assert body["max_tokens"] == 1000 and body["reasoning"] == {"enabled": False}
+        assert body["response_format"] == {"type": "json_object"}
+        return httpx.Response(200, json={"usage": {"prompt_tokens": 100, "completion_tokens": 4, "total_tokens": 104},
+                                         "choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]})
+
+    async def check():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle), trust_env=False, verify=False) as client:
+            model = NeoFlowHaiku(HaikuConfig("https://neoflow.neo-net.com/api/v1", HAIKU_55, "fixture"), client)
+            result = await model.complete([{"role": "user", "content": "synthetic"}], structured=True)
+            assert result.finish_reason == "stop" and result.usage.total_tokens == 104
+
+    asyncio.run(check())
 
 
 def test_uncertain_charges_stop_resume_and_never_retry(store, monkeypatch):
@@ -228,7 +278,7 @@ def test_uncertain_charges_stop_resume_and_never_retry(store, monkeypatch):
         async def reserve_input(self, messages):
             return 256
 
-        async def complete(self, messages):
+        async def complete(self, messages, *, structured):
             raise PilotModelError("model_transport_failed", billed_unknown=True)
 
     monkeypatch.setattr(pilot, "_check_upstream", upstream)

@@ -418,7 +418,7 @@ async def run_one(batch_id, sample_id, lease, model, settings, *, current_conten
             sample = _leased_sample(db, sample_id, lease)
             doc = _frozen_doc(db, sample, settings)
             hint = sample.genre_hint
-            if RUBRICS[hint].tier == "D":
+            if hint in RUBRICS and RUBRICS[hint].tier == "D":
                 _finish(db, batch_id, sample_id, lease, "registry_only")
                 return
             rules = sample.old_rule_config
@@ -453,7 +453,7 @@ async def run_one(batch_id, sample_id, lease, model, settings, *, current_conten
             if attempt is None:
                 continue
             try:
-                completion = await model.complete(prompts[variant])
+                completion = await model.complete(prompts[variant], structured=variant == "new")
             except PilotModelError as exc:
                 with SessionLocal() as db:
                     call = db.get(RDPilotCall, (sample_id, variant, attempt), with_for_update=True)
@@ -467,7 +467,7 @@ async def run_one(batch_id, sample_id, lease, model, settings, *, current_conten
                                    rule_config=rules, genre_hint=hint, positions=positions)
             except ValueError as exc:
                 details = {"status": str(exc) if str(exc) in {"model_output_incomplete", "model_result_invalid"} else "model_result_invalid"}
-            if variant == "old":
+            if variant == "old" or details.get("status") == "basic_compliance_only":
                 details["ruleConfigRef"] = rule_ref
             if current_content:
                 details["sourceMode"] = "current"

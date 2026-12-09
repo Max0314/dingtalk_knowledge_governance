@@ -10,6 +10,7 @@ const labels = {
   draft: '待批准', approved: '待运行', running: '评审中', paused: '已暂停', stopped: '已停止', complete: '已结束',
   queued: '待处理', skipped: '已跳过', failed: '失败', registry_only: '仅登记', pass: '通过建议',
   return: '待改进', manual_review: '待人工复核', classification_pending: '待确认分类',
+  basic_compliance_only: '仅基础合规', missing_check_results: '缺少检查项', invalid_check_results: '检查项无效',
   input_over_limit: '超出输入上限', approved_document_changed: '文档版本或组织归属已变化',
   extract_incomplete: '正文无法完整提取', source_version_unavailable: '无法核对文档源版本',
   model_output_incomplete: '模型输出不完整', model_result_invalid: '模型返回格式异常',
@@ -59,9 +60,13 @@ function showReport(data) {
   const body = element('tbody');
   for (const item of data.items) {
     const entry = element('tr');
+    const basic = item.new?.basicScore;
+    const result = statusLabel(item.new?.suggestion || item.code || item.new?.status || item.state);
+    const fallback = item.new?.status === 'basic_compliance_only' && item.new.fallbackReason;
     entry.append(element('td', item.name, 'pilot-doc'), element('td', item.department),
-      element('td', item.new?.genre || item.genreHint), element('td', amount(item.old?.score)), element('td', amount(item.new?.score)),
-      element('td', amount(item.human?.score)), element('td', statusLabel(item.new?.suggestion || item.code || item.new?.status || item.state)),
+      element('td', item.new?.genre || item.genreHint), element('td', amount(item.old?.score)),
+      element('td', basic == null ? amount(item.new?.score) : `基础合规 ${amount(basic)} 分`),
+      element('td', amount(item.human?.score)), element('td', fallback ? `${result} · ${statusLabel(fallback)}` : result),
       element('td', amount(item.tokens)));
     body.append(entry);
   }

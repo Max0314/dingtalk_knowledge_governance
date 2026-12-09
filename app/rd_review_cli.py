@@ -48,6 +48,8 @@ def safe_report(db, batch_id):
     items = report.pop("items")
     report["scores"] = [{k: row[k] for k in ("position", "department", "state", "code", "tokens")} |
                         {"old": (row["old"] or {}).get("score"), "new": (row["new"] or {}).get("score"),
+                         "basicScore": (row["new"] or {}).get("basicScore"),
+                         "fallbackReason": (row["new"] or {}).get("fallbackReason"),
                          "genre": (row["new"] or {}).get("genre", row["genreHint"]),
                          "suggestion": (row["new"] or {}).get("suggestion"),
                          "newStatus": (row["new"] or {}).get("status"),
