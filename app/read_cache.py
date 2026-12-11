@@ -257,7 +257,7 @@ def install(app):
 
 def _maintain():
     # Core screens prewarm after startup, independently of the first viewer.
-    core = ["file_inventory", "dashboard", "metrics_monthly", "metrics_increments_tree",
+    core = ["file_inventory", "metrics_monthly", "metrics_increments_tree",
             "uploader_months_api", "files_unified", "workspaces", "reviews_list"]
     while not _stop.is_set():
         if enabled():

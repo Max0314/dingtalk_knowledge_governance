@@ -2,7 +2,7 @@
 from collections import Counter, defaultdict
 
 from fastapi import HTTPException
-from sqlalchemy import func, select, tuple_
+from sqlalchemy import case, func, select, tuple_
 
 from .bi_models import (BIIdentityMonth, BIInventory, BIInventoryCapacity, BIInventoryCapacityState,
                         BIProjectionState, BIUploadDay)
@@ -56,6 +56,53 @@ def collect(db):
 def counts(db):
     ready(db)
     return dict(db.execute(select(BIInventory.workspace_id, BIInventory.file_count)).all())
+
+
+def dashboard_filter_options(db, query, month='', scope='', levels=None):
+    """Find filter targets in the directory and workspace registry only."""
+    from .service import workspace_level, workspace_level_selected, workspace_name_is_ignored
+
+    if not query:
+        return []
+    search = query.lower()
+    settings = get_settings()
+    org = EmployeeOrgMonth
+    month_limit = (org.month <= month,) if month else ()
+    directory_month = db.scalar(select(func.max(org.month)).where(org.details_ready.is_(True), *month_limit))
+    directory = (org.month == directory_month, org.details_ready.is_(True))
+    members = set(db.scalars(select(org.department_name).where(*directory, org.is_rd_system.is_(True)).distinct())) if scope else None
+    options = defaultdict(list)
+    owners = set()
+    for key, name, owner in db.execute(select(Workspace.workspace_id, Workspace.name, Workspace.owner_department_name)
+                                      .where(Workspace.is_active.is_(True))):
+        if (not workspace_level_selected(workspace_level(name), levels, scope)
+                or workspace_name_is_ignored(settings, name) or members is not None and owner not in members):
+            continue
+        if search in name.lower():
+            options['workspace'].append({'kind': 'workspace', 'id': key, 'label': name, 'department': owner})
+        if owner and search in owner.lower():
+            owners.add(owner)
+    options['owner'] = [{'kind': 'owner', 'label': name} for name in owners]
+
+    def rank(value):
+        label = value['label'].lower()
+        return (0 if label == search else 1 if label.startswith(search) else 2,
+                label, value.get('department', ''), value.get('group', ''), value.get('id', ''))
+
+    if directory_month:
+        for kind, field, fields in (
+            ('person', org.employee_name, (org.employee_name, org.department_name, org.biz_group_name, org.employee_key)),
+            ('department', org.department_name, (org.department_name,)),
+            ('group', org.biz_group_name, (org.biz_group_name, org.department_name)),
+        ):
+            folded = func.lower(field)
+            relevance = case((folded == search, 0), (folded.startswith(search, autoescape=True), 1), else_=2)
+            rows = db.execute(select(*fields).where(*directory, field != '', folded.contains(search, autoescape=True))
+                              .group_by(*fields).order_by(relevance, *fields).limit(5))
+            for row in rows:
+                option = dict(zip(('label', 'department', 'group', 'id'), row))
+                options[kind].append({'kind': kind, **option})
+    return sorted((item for items in options.values() for item in sorted(items, key=rank)[:5]), key=rank)
 
 
 def knowledge_inventory(db, scope='', levels=None):

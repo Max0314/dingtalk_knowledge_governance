@@ -5,13 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>钉钉知识库治理</title>
 <link rel="icon" type="image/png" href="assets/brand/app-icon.png?v=20260818a">
-<link rel="stylesheet" href="styles.css?v=20261211-levels1">
-<script>
-/* 首屏并发：总览接口在这里就发出，而不是等 1MB 的 echarts 下载+解析完、
-   app.js 执行、再串行等一次 auth/me 之后才开始。未登录时这次预取拿到 401
-   并作废，登录跳转仍由 app.js 的 auth/me 分支统一负责。 */
-window.__boot=(!location.hash||/^#\/?overview$/.test(location.hash))?fetch('api/v1/dashboard/overview').then(function(r){return r.ok?r.json():null}).catch(function(){return null}):null;
-</script>
+<link rel="stylesheet" href="styles.css?v=20261211-dashboard1">
 </head>
 <body>
 <div class="app-layout">
@@ -29,7 +23,7 @@ window.__boot=(!location.hash||/^#\/?overview$/.test(location.hash))?fetch('api/
   <aside class="app-sidebar" id="sidebar">
     <nav>
       <div class="nav-group"><div class="nav-group-title">工作台</div>
-        <button class="nav active" data-view="overview"><span class="nav-ico" aria-hidden="true">▣</span>知识库看板</button>
+        <button class="nav active" data-view="increments"><span class="nav-ico" aria-hidden="true">▣</span>知识库看板</button>
         <button class="nav" data-view="documents"><span class="nav-ico" aria-hidden="true">▤</span>文档检索</button>
         <button class="nav" data-view="workspaces"><span class="nav-ico">◈</span>知识库管理</button>
         <button class="nav" data-view="reviews"><span class="nav-ico">✓</span>历史评审</button>
@@ -44,8 +38,7 @@ window.__boot=(!location.hash||/^#\/?overview$/.test(location.hash))?fetch('api/
   </aside>
   <div class="sidebar-backdrop" id="backdrop"></div>
   <main class="app-main"><div id="runtimeNotice" class="runtime-notice" role="status" hidden></div><div id="app" class="page-shell">
-    <!-- 骨架屏按总览页的真实版式占位：加载态和完成态高度接近，页面不再从
-         一张小卡片突然长到两屏，滚动条也就不会中途冒出来。 -->
+    <!-- 预留看板的主要区域，避免加载中页面高度大幅变化。 -->
     <div class="skeleton skeleton-head"></div>
     <div class="grid metrics" aria-hidden="true">
       <div class="skeleton skeleton-card"></div><div class="skeleton skeleton-card"></div>
@@ -58,7 +51,8 @@ window.__boot=(!location.hash||/^#\/?overview$/.test(location.hash))?fetch('api/
 </div>
 <div id="toast" class="toast"></div>
 <script src="inventory.js?v=20261211-levels1"></script>
-<script src="explore.js?v=20261211-levels1"></script>
-<script src="app.js?v=20261206-pilot1"></script>
+<script src="dashboard-search.js?v=20261211-dashboard1"></script>
+<script src="explore.js?v=20261211-dashboard1"></script>
+<script src="app.js?v=20261211-dashboard1"></script>
 </body>
 </html>

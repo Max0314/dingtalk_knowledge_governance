@@ -16,13 +16,13 @@ const messages = {
 };
 function returnTarget() {
   const fallback = new URL('./', location.href);
-  fallback.hash = '#/overview';
+  fallback.hash = '#/increments';
   try {
     const target = new URL(params.get('return_url') || './', baseUrl);
     if (target.origin !== baseUrl.origin || ![baseUrl.pathname, baseUrl.pathname + 'index.html'].includes(target.pathname)) return fallback.href;
     // A server cannot read a fragment. Browsers preserve it across the entry
     // redirect; carry it back into the signed return URL to restore deep links.
-    if (!target.hash) target.hash = location.hash || '#/overview';
+    if (!target.hash) target.hash = location.hash || '#/increments';
     return target.href;
   } catch (_) { return fallback.href; }
 }

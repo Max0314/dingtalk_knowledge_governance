@@ -48,7 +48,7 @@ test('valid session restores the fragment preserved by an entry redirect', async
 test('external return target cannot be used', async () => {
   const result = await page({status: 200, data: {auth_enabled: false}},
     'https://example.invalid/knowledge_governance/login.html?return_url=https%3A%2F%2Foutside.invalid');
-  assert.deepEqual(result.replacements, ['https://example.invalid/knowledge_governance/#/overview']);
+  assert.deepEqual(result.replacements, ['https://example.invalid/knowledge_governance/#/increments']);
 });
 test('callback error is visible and authorization can be retried', async () => {
   const result = await page({status: 401, data: {}},

@@ -11,7 +11,7 @@ function workspaceLevelSummary(mask){
 }
 
 const explorerPositions=new Map();
-const explorerPanels={period:'.kg-chart-details',search:'#kg-search-form .kg-more-filters',analysis:'#kg-analysis-more'};
+const explorerPanels={period:'.kg-chart-details',search:'#kg-search-form .kg-more-filters'};
 let explorerEntrySequence=0;
 
 function ensureExplorerEntry(){
@@ -134,9 +134,20 @@ function searchFromAnalysis(st){
     ws:st.ws,wsName:st.wsName,dept:st.dept,group:st.group,employee:st.person,personLabel:st.personLabel,backTo:state.analysisView?.appliedHash||location.hash});
 }
 
+function dismissDashboardPopovers(event){
+  const toolbar=document.querySelector('#analysisFilters');
+  if(!toolbar)return;
+  for(const details of toolbar.querySelectorAll('.kg-control-popover[open]')){
+    if(!details.contains(event.target))details.open=false;
+  }
+  const search=toolbar.querySelector('#kg-dashboard-search');
+  if(search&&!search.contains(event.target))state.analysisView?.closeSearch?.();
+}
+
 function analysisControls(st){
   const current=dashboardMonth(),currentYear=current.slice(0,4),year=st.year||st.month?.slice(0,4)||currentYear;
-  const holder=document.querySelector('#analysisFilters');
+  const holder=document.querySelector('#analysisControls');
+  state.analysisView.filters=st;
   const selectedLevels=workspaceLevelMask(st.levels);
   const crumbs=[drillButton('全部年份','all',st.period==='all')];
   if(st.year||st.month)crumbs.push(drillButton(`${year} 年`,'year',st.period==='year'));
@@ -146,8 +157,7 @@ function analysisControls(st){
     st.dept&&filterChip(`上传人归属 · ${st.dept}`,'dept,group,person,personLabel'),
     st.group&&filterChip(`业务组 · ${st.group}`,'group,person,personLabel'),st.person&&filterChip(st.personLabel||'已选上传人','person,personLabel'),
     st.ws&&filterChip(st.wsName||'已选知识库','ws,wsName')].filter(Boolean);
-  holder.innerHTML=`<div class="kg-tools-row">
-      <details class="kg-control-popover" id="kg-time-control"><summary><span>时间</span><b>${esc(fullAnalysisTime(st))}</b></summary>
+  holder.innerHTML=`<details class="kg-control-popover" id="kg-time-control"><summary><span>时间</span><b>${esc(fullAnalysisTime(st))}</b></summary>
         <div class="kg-control-menu kg-time-menu"><div class="kg-control-head"><strong>选择统计时间</strong><div class="kg-year-step">
           <button type="button" class="secondary" data-year-step="-1" aria-label="前一年">‹</button><label class="sr-only" for="kg-picker-year">年份</label>
           <input class="input" id="kg-picker-year" type="number" min="1900" max="${currentYear}" value="${esc(year)}" required>
@@ -160,16 +170,7 @@ function analysisControls(st){
         <form class="kg-control-menu kg-level-menu" id="kg-level-form"><fieldset><legend>计入统计的知识库等级</legend>
           ${workspaceLevelOptions.map(([bit,code,label])=>`<label><input type="checkbox" name="level" value="${bit}" ${selectedLevels&bit?'checked':''}>${code?`${code} · `:''}${label}</label>`).join('')}
           </fieldset><div class="kg-control-foot"><button type="button" class="kg-inline-link" id="kg-level-default">恢复默认</button>
-          <button type="submit" class="primary">应用</button></div></form></details>
-      <details class="kg-control-popover" id="kg-analysis-more"><summary><b>更多筛选</b>${chips.length?`<span class="kg-filter-count">${chips.length}</span>`:''}</summary>
-        <form id="kg-analysis-form" class="kg-control-menu kg-more-menu">
-          <label class="kg-search-field">库所属部门<select class="input" id="kg-owner-option" name="owner"><option value="">全部部门</option>${st.owner?`<option selected value="${esc(st.owner)}">${esc(st.owner)}</option>`:''}</select></label>
-          <label class="kg-search-field">知识库<select class="input" id="kg-workspace-option" name="workspace"><option value="">全部知识库</option>${st.ws?`<option selected value="${esc(st.ws)}">${esc(st.wsName||'所选知识库')}</option>`:''}</select></label>
-          <label class="kg-search-field">上传人所属部门<input class="input" name="department" value="${esc(st.dept||'')}" placeholder="填写部门全称" maxlength="255"></label>
-          <label class="kg-search-field">上传人业务组<input class="input" name="group" value="${esc(st.group||'')}" placeholder="填写业务组全称" maxlength="255"></label>
-          <div class="kg-control-foot"><button type="button" class="kg-inline-link" id="kg-reset-draft">重置条件</button><button type="submit" class="primary">应用筛选</button></div>
-        </form></details>
-    </div>`;
+          <button type="submit" class="primary">应用</button></div></form></details>`;
   const trail=document.querySelector('#analysisTrail');
   trail.innerHTML=`<div class="kg-explorer-top"><nav class="kg-breadcrumb" aria-label="时间下钻路径">${crumbs.join('<span aria-hidden="true">›</span>')}</nav>
       <button type="button" class="secondary kg-quiet" id="kg-analysis-back" ${st.period==='all'?'hidden':''}>← ${st.day?'返回整月':st.month?'返回全年':'返回全部年份'}</button></div>
@@ -178,7 +179,7 @@ function analysisControls(st){
   trail.querySelectorAll('[data-time-depth]').forEach(button=>button.onclick=()=>setDepth(button.dataset.timeDepth));
   trail.querySelector('#kg-analysis-back').onclick=()=>setDepth(st.day?'month':st.month?'year':'all');
   bindFilterChips(trail,st,next=>exploreRoute('increments',next));
-  const time=holder.querySelector('#kg-time-control'),more=holder.querySelector('#kg-analysis-more'),levelControl=holder.querySelector('#kg-level-control'),picker=holder.querySelector('#kg-picker-year');
+  const time=holder.querySelector('#kg-time-control'),levelControl=holder.querySelector('#kg-level-control'),picker=holder.querySelector('#kg-picker-year');
   const grid=holder.querySelector('#kg-month-grid');
   const drawMonths=()=>{
     const value=picker.value;
@@ -206,22 +207,18 @@ function analysisControls(st){
     if(value==='current')pick('month','',current);
     if(value==='all')pick('all');
   });
-  time.ontoggle=()=>{if(time.open){more.open=false;levelControl.open=false}};
-  levelControl.ontoggle=()=>{if(levelControl.open){time.open=false;more.open=false}};
-  let optionsLoaded=false;
-  more.ontoggle=()=>{
-    if(!more.open)return;
-    time.open=false;
-    levelControl.open=false;
-    if(!optionsLoaded){optionsLoaded=true;loadWorkspaceOptions('#kg-workspace-option');loadDeptOptions('#kg-owner-option')}
+  time.ontoggle=()=>{
+    if(time.open)levelControl.open=false;
+    else {picker.value=year;drawMonths()}
   };
-  [time,more,levelControl].forEach(popover=>popover.onkeydown=event=>{
+  [time,levelControl].forEach(popover=>popover.onkeydown=event=>{
     if(event.key==='Escape'&&popover.open){popover.open=false;popover.querySelector('summary').focus({preventScroll:true})}
   });
   const scope=holder.querySelector('[name="scope"]');
   scope.onchange=()=>{const next=scope.value;scope.value=st.scope||'';analysisRoute(st,{scope:next})};
   const levelForm=holder.querySelector('#kg-level-form');
   const checkboxes=[...levelForm.querySelectorAll('[name="level"]')];
+  levelControl.ontoggle=()=>{if(levelControl.open)time.open=false;else levelForm.reset()};
   holder.querySelector('#kg-level-default').onclick=()=>{
     checkboxes.forEach(input=>{input.checked=Boolean(defaultWorkspaceLevels&Number(input.value))});
   };
@@ -231,21 +228,6 @@ function analysisControls(st){
     levelControl.open=false;
     levelControl.querySelector('summary').focus({preventScroll:true});
     if(levels!==selectedLevels)analysisRoute(st,{levels});
-  };
-  const form=holder.querySelector('#kg-analysis-form');
-  let resetDraft=false;
-  holder.querySelector('#kg-reset-draft').onclick=()=>{
-    resetDraft=true;
-    Array.from(form.elements).filter(el=>el.name).forEach(el=>{el.value=''});
-  };
-  form.onsubmit=event=>{
-    event.preventDefault();
-    const fields=form.elements,dept=fields.department.value.trim(),group=fields.group.value.trim(),ws=fields.workspace.value;
-    const keepPerson=!resetDraft&&dept===(st.dept||'')&&group===(st.group||'');
-    more.open=false;
-    more.querySelector('summary').focus({preventScroll:true});
-    analysisRoute(st,{owner:fields.owner.value,ws,wsName:ws?(state.coverageNames[ws]||fields.workspace.selectedOptions[0].textContent):'',
-      dept,group,person:keepPerson?st.person:'',personLabel:keepPerson?st.personLabel:''});
   };
 }
 
@@ -444,14 +426,12 @@ async function renderTreeSection(st=analysisState()){
     if(error)explorerFeedback(status,`${error}${view.loaded?' 当前显示上次结果。':''}`,()=>renderTreeSection(st));
     return false;
   }
-  const more=document.querySelector('#kg-analysis-more')?.open;
   const active=document.activeElement;
   const focusTarget=active?.closest('#kg-time-control')?'#kg-time-control summary':active?.closest('#kg-level-control')?'#kg-level-control summary':
-    active?.closest('#kg-analysis-more')?'#kg-analysis-more summary':active?.matches('#analysisFilters [name="scope"]')?'#analysisFilters [name="scope"]':'';
+    active?.matches('#analysisFilters [name="scope"]')?'#analysisFilters [name="scope"]':'';
   keepExplorerAnchor(layout,()=>{
     state.inc=st;
     analysisControls(st);
-    if(more)document.querySelector('#kg-analysis-more').open=true;
     if(focusTarget)document.querySelector(focusTarget).focus({preventScroll:true});
     paintAnalysis(st,tree,view);
     view.loaded=true;
@@ -467,7 +447,14 @@ async function increments({local=false}={}){
   if(!local){
     state.analysisView={};
     shell('知识库看板','查看新增走向，从时间和归属定位文档。',`
-      <section class="card kg-filter-panel kg-sticky-tools" id="analysisFilters" aria-label="增量筛选"></section>
+      <section class="card kg-filter-panel kg-sticky-tools" id="analysisFilters" aria-label="看板筛选">
+        <div class="kg-tools-row"><div id="analysisControls" class="kg-analysis-controls"></div>
+          <div id="kg-dashboard-search" class="kg-dashboard-search">
+            <input class="input" type="text" role="combobox" aria-label="搜索知识库、人员、部门、业务组" aria-autocomplete="list" aria-expanded="false" aria-controls="kg-dashboard-options"
+              placeholder="搜索知识库、人员、部门、业务组" maxlength="64" autocomplete="off" spellcheck="false">
+            <div class="kg-control-menu kg-dashboard-suggestions" hidden><p role="status"></p><ul id="kg-dashboard-options" role="listbox" aria-label="搜索结果"></ul></div>
+          </div></div>
+      </section>
       <div id="analysisTrail" class="kg-current-context"></div>
       <div id="analysisMetrics" class="kg-kpi-row" aria-live="polite">${['新增文件','日常新增','批量导入'].map((name,index)=>`<article class="card kg-kpi ${index===0?'kg-kpi-feature':''}"><span class="kg-kpi-label">${name}</span><strong class="kg-kpi-number"><span>—</span> <small>份</small></strong><span class="kg-kpi-note"></span></article>`).join('')}</div>
       <div id="treeCard"><div class="kg-analysis-grid kg-explorer-grid">
@@ -482,9 +469,12 @@ async function increments({local=false}={}){
       <section class="kg-inventory" id="knowledge-inventory" aria-labelledby="kg-inventory-title">
         <header class="kg-panel-heading"><div><h2 id="kg-inventory-title">知识库盘点</h2><p>当前存量 · 按知识库归属</p></div></header>
         <p class="kg-explorer-feedback" data-inventory-status role="status" hidden></p><div data-inventory-content></div>
-      </section>`,dashboardTabs('increments'));
+      </section>`);
     const st=analysisState();
     analysisControls(st);
+    state.analysisView.closeSearch=mountDashboardSearch(document.querySelector('#kg-dashboard-search'),()=>state.analysisView.filters);
+    document.addEventListener('pointerdown',dismissDashboardPopovers);
+    document.addEventListener('focusin',dismissDashboardPopovers);
     void loadKnowledgeInventory(st.scope,st.levels);
   }
   return renderTreeSection();

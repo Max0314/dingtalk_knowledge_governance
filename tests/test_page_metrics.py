@@ -150,6 +150,38 @@ def test_workspace_levels_filter_stock_increments_and_document_drill(local):
         assert [row['node_id'] for row in docs['items']] == ['own']
 
 
+def test_dashboard_filter_search_matches_chinese_names_in_the_selected_scope(local):
+    sessions, bind = local
+    with sessions.begin() as db:
+        db.get(Workspace, 'good').name = 'C-工程资料'
+        db.get(Workspace, 'good').owner_department_name = '工程研发部'
+        db.get(Workspace, 'personal').name = 'I-工程笔记'
+        db.get(Workspace, 'personal').owner_department_name = '工程研发部'
+        db.add_all([
+            EmployeeOrgMonth(month='2026-11', employee_key='sample-one', employee_name='林工程', department_name='工程研发部',
+                             biz_group_name='工程平台组', details_ready=True, is_rd_system=True),
+            EmployeeOrgMonth(month='2026-11', employee_key='sample-two', employee_name='林工程', department_name='交付部',
+                             biz_group_name='工程平台组', details_ready=True),
+            EmployeeOrgMonth(month='2026-12', employee_key='sample-three', employee_name='新工程', department_name='工程研发部',
+                             biz_group_name='工程平台组', details_ready=True),
+        ])
+    statements = []
+    def record(conn, cursor, sql, *args):
+        statements.append(sql.lower())
+    event.listen(bind, 'before_cursor_execute', record)
+    try:
+        with sessions() as db:
+            items = page_metrics.dashboard_filter_options(db, '工程', '2026-11', 'rd_system', 23)
+            assert page_metrics.dashboard_filter_options(db, '%工程', '2026-11') == []
+    finally:
+        event.remove(bind, 'before_cursor_execute', record)
+    assert {item['kind'] for item in items} == {'workspace', 'owner', 'department', 'person', 'group'}
+    assert [item['id'] for item in items if item['kind'] == 'workspace'] == ['good']
+    assert {item['id'] for item in items if item['kind'] == 'person'} == {'sample-one', 'sample-two'}
+    assert {item['department'] for item in items if item['kind'] == 'group'} == {'工程研发部', '交付部'}
+    assert not any('from documents' in sql or 'from historical_file_nodes' in sql for sql in statements)
+
+
 def test_increment_distribution_matches_filtered_trend(local):
     sessions, _ = local
     with sessions() as db:

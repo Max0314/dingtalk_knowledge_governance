@@ -44,7 +44,7 @@ async function regionFetch(name,url,onRetry,{onError}={}){
   finally{if(parent)parent.signal.removeEventListener('abort',cancel)}
 }
 const app=document.querySelector('#app');
-const state={view:'overview',coverageNames:{},depth:0};
+const state={view:'increments',coverageNames:{},depth:0};
 const nf=v=>Number(v||0).toLocaleString('zh-CN');
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
 const fmt=v=>esc(v||'—');
@@ -175,61 +175,12 @@ function statusChip(item){if(item.status==='scanned')return '<span class="chip g
 function bindDocRows(){document.querySelectorAll('[data-doc]').forEach(x=>x.onclick=()=>goDoc(x.dataset.doc))}
 
 /* ---- views ---- */
-function dashboardTabs(active){
-  return `<nav class="kg-view-tabs" aria-label="看板视图">
-    <a href="#/overview" ${active==='overview'?'aria-current="page"':''}>总览</a>
-    <a href="#/increments" ${active==='increments'?'aria-current="page"':''}>增量分析</a>
-  </nav>`;
-}
-
 function dashboardMonth(){
   const parts=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit'}).formatToParts(new Date());
   return `${parts.find(p=>p.type==='year').value}-${parts.find(p=>p.type==='month').value}`;
 }
 
 const dateLabel=(key,level)=>level==='year'?`${key} 年`:level==='month'?`${Number(key.slice(5))} 月`:`${Number(key.slice(8))} 日`;
-
-async function overview(){
-  const controller=navAbort;
-  let d=null;
-  if(window.__boot){d=await window.__boot;window.__boot=null}
-  if(!d)d=await api('/api/v1/dashboard/overview');
-  ensureCurrentNav(controller);
-  const metric=d.metrics,rd=d.rd_progress,current=dashboardMonth();
-  const goalsReady=rd?.rate!=null,goal=rd?.target??500;
-  const pct=goalsReady?Math.max(0,Math.min(100,rd.rate/goal*100)):0;
-  const annual=Object.entries(d.yearly||{}).sort(([left],[right])=>right.localeCompare(left));
-  shell('知识库看板','查看知识库规模、文件新增和研发年度目标。',`
-    <div class="kg-kpi-row kg-overview-kpis">
-      <article class="card kg-kpi"><div class="kg-kpi-label">文件存量</div><div class="kg-kpi-number">${nf(metric.total_files)} <small>份</small></div><a class="kg-inline-link" href="#/workspaces">${nf(metric.workspace_count)} 个已登记知识库 ›</a></article>
-      <article class="card kg-kpi"><div class="kg-kpi-label">本月新增</div><div class="kg-kpi-number">${nf(metric.month_increment)} <small>份</small></div><span class="kg-kpi-note">${esc(current)} · 按文档创建时间</span></article>
-      <article class="card kg-kpi kg-goal">
-        <div class="kg-goal-top"><span>研发年度目标</span><span class="kg-goal-target">目标 ${nf(goal)}%</span></div>
-        <div class="kg-kpi-number ${goalsReady?'':'kg-kpi-empty'}">${goalsReady?`${nf(rd.rate)}<small>%</small>`:'待补齐基数'}</div>
-        <div class="kg-progress" role="progressbar" aria-label="研发年度目标进度" aria-valuemin="0" aria-valuemax="100"${goalsReady?` aria-valuenow="${Math.round(pct)}"`:''}><span style="width:${pct}%"></span></div>
-        <div class="kg-goal-note">${goalsReady?`${nf(rd.current)} 份本年新增 ÷ ${nf(rd.baseline)} 份上年新增`:'研发七部门所属库 · 排除个人库'}</div>
-      </article>
-    </div>
-    <div class="kg-overview-grid">
-      <section class="card kg-panel"><div class="kg-panel-heading"><div><h2>月度新增趋势</h2><p>近 ${nf(d.monthly?.length||0)} 个有数据的月份</p></div><button class="secondary kg-quiet" id="go-increments">查看增量明细 ›</button></div>
-        ${d.monthly?.length?'<div id="trendChart" class="chart kg-main-chart" aria-label="日常新增和批量导入趋势"></div>':'<p class="kg-empty">暂无月度新增数据</p>'}
-      </section>
-      <section class="card kg-panel kg-year-panel"><div class="kg-panel-heading"><div><h2>年度新增</h2><p>日常新增与批量导入</p></div></div>
-        ${annual.length?`<ul class="kg-year-list">${annual.map(([year,row])=>{
-          const routineShare=row.total?Math.round(row.routine*100/row.total):0;
-          return `<li><button class="kg-year-button" data-goyear="${esc(year)}"><span><b>${esc(year)} 年</b><small>日常 ${nf(row.routine)} · 批量 ${nf(row.bulk_import)}</small></span><span><strong>${nf(row.total)}</strong><span class="kg-chevron" aria-hidden="true">›</span></span></button><div class="kg-year-bar" aria-hidden="true"><span style="width:${routineShare}%"></span></div></li>`;
-        }).join('')}</ul>`:'<p class="kg-empty">暂无年度数据</p>'}
-      </section>
-    </div>
-    ${d.org_context?.note?`<details class="kg-data-note"><summary>统计范围与口径</summary><p>${esc(d.org_context.note)}</p></details>`:''}
-  `,dashboardTabs('overview'));
-  document.querySelector('#go-increments').onclick=()=>goToAnalysis(current.slice(0,4));
-  document.querySelectorAll('[data-goyear]').forEach(button=>button.onclick=()=>goToAnalysis(button.dataset.goyear));
-  if(d.monthly?.length){
-    renderChart('trendChart',lineOption(d.monthly.map(row=>({label:row.month,total:row.routine+row.bulk_import})),'trend'));
-    bindChartDrill('trendChart',{keys:d.monthly.map(r=>r.month),labels:d.monthly.map(r=>r.month),onDrill:month=>goToAnalysis('',month)});
-  }
-}
 
 /* 只要 id→名称。原先调 /metrics/coverage，那个接口会为每个知识库构造完整
    明细（状态、部门、基线与实时计数），下拉框一个字段都用不上。 */
@@ -589,13 +540,13 @@ function renderUser(u){const box=document.querySelector('#userBox');if(!box)retu
 
 /* ---- hash router：#/视图、#/doc/:id、#/ws/:id。浏览器前进/后退可用，
    详情页"返回"走 history.back() 回到真实来源页。 ---- */
-const views={overview,increments,documents,reviews,rules,workspaces,models,diagnostics};
+const views={increments,documents,reviews,rules,workspaces,models,diagnostics};
 function routeOf(hash){const h=(hash||'').split('?')[0].replace(/^#\/?/,'');const i=h.indexOf('/');
   const head=i<0?h:h.slice(0,i),rest=i<0?'':decodeURIComponent(h.slice(i+1));
   if(head==='doc'&&rest)return{view:'documents',key:h,run:()=>documentDetail(rest)};
   if(head==='ws'&&rest)return{view:'workspaces',key:h,run:()=>workspaceDetail(rest)};
   if(views[head])return{view:head,key:head,run:views[head],local:head==='increments'||head==='documents'};
-  return{view:'overview',key:'overview',run:overview}}
+  return{view:'increments',key:'increments',run:increments,local:true}}
 /* 页面骨架：点击导航后立刻有反馈，不再停在上一页直到接口返回；高度也和
    真实内容接近，落地时不会再把页面顶一下。 */
 function pageSkeleton(){disposeCharts();
@@ -604,6 +555,9 @@ function pageSkeleton(){disposeCharts();
   <div class="skeleton skeleton-chart" aria-hidden="true"></div>
   <div class="skeleton skeleton-table" aria-hidden="true"></div>`}
 function render({restore=false,restoreMatch=false}={}){if(!state.authReady)return;if(navAbort)navAbort.abort();
+  if(!location.hash||/^#\/?overview(?=\?|$)/.test(location.hash)){
+    history.replaceState(history.state,'',location.hash?location.hash.replace(/^#\/?overview/,'#/increments'):'#/increments');
+  }
   navAbort=window.AbortController?new AbortController():null;
   const r=routeOf(location.hash),local=r.local&&state.routeKey===r.key&&Boolean(document.querySelector(r.key==='increments'?'#treeCard':'#bl-results'));
   state.renderEntry=ensureExplorerEntry();
@@ -613,7 +567,7 @@ function render({restore=false,restoreMatch=false}={}){if(!state.authReady)retur
   state.renderHash=location.hash;
   state.view=r.view;document.body.classList.remove('sidebar-open');
   document.querySelectorAll('.nav').forEach(b=>{
-    const active=b.dataset.view===(r.view==='increments'?'overview':r.view);
+    const active=b.dataset.view===r.view;
     b.classList.toggle('active',active);
     if(active){b.setAttribute('aria-current','page');const menu=b.closest('details');if(menu)menu.open=true}
     else b.removeAttribute('aria-current');
@@ -650,6 +604,5 @@ document.querySelector('#backdrop').onclick=()=>document.body.classList.remove('
     if(!r.ok||typeof d.auth_enabled!=='boolean'||(d.auth_enabled&&!d.user?.union_id))throw new Error('auth_unavailable');
     state.authEnabled=d.auth_enabled;renderUser(d.user);state.authReady=true;
   }catch(e){renderLogin('service_unavailable');return}finally{clearTimeout(timer)}
-  if(!location.hash)history.replaceState(null,'','#/overview');
   refreshRuntimeStatus();
   render()})();

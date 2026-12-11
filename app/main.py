@@ -302,6 +302,20 @@ def metrics_knowledge_inventory(scope: str = Query(default='', pattern=r'^$|^rd_
     return page_metrics.knowledge_inventory(db, scope, levels)
 
 
+@app.get('/api/v1/metrics/filter-options')
+def metrics_filter_options(query: str = Query(default='', max_length=64),
+                           month: str = Query(default='', pattern=r'^$|^\d{4}-(0[1-9]|1[0-2])$'),
+                           scope: str = Query(default='', pattern=r'^$|^rd_system$'),
+                           levels: int | None = Query(default=None, ge=0, le=ALL_WORKSPACE_LEVELS),
+                           db: Session = Depends(db_session)):
+    from sqlalchemy.exc import DBAPIError
+    from .page_metrics import dashboard_filter_options
+    try:
+        return {'items': dashboard_filter_options(db, query.strip(), month, scope, levels)}
+    except DBAPIError:
+        raise HTTPException(503, '搜索暂时不可用，请稍后重试。') from None
+
+
 @app.get("/api/v1/metrics/coverage")
 def metrics_coverage(db: Session = Depends(db_session)):
     return metrics.coverage(db)
