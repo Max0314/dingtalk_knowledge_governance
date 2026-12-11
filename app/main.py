@@ -294,6 +294,12 @@ def metrics_monthly(year: str = Query(default="", pattern=r"^$|^\d{4}$"), db: Se
     return metrics.monthly_increments(db, year)
 
 
+@app.get('/api/v1/metrics/knowledge-inventory')
+def metrics_knowledge_inventory(scope: str = Query(default='', pattern=r'^$|^rd_system$'), db: Session = Depends(db_session)):
+    from . import page_metrics
+    return page_metrics.knowledge_inventory(db, scope)
+
+
 @app.get("/api/v1/metrics/coverage")
 def metrics_coverage(db: Session = Depends(db_session)):
     return metrics.coverage(db)

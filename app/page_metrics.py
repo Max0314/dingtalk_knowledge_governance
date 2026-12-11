@@ -4,7 +4,8 @@ from collections import Counter, defaultdict
 from fastapi import HTTPException
 from sqlalchemy import func, select, tuple_
 
-from .bi_models import BIIdentityMonth, BIInventory, BIProjectionState, BIUploadDay
+from .bi_models import (BIIdentityMonth, BIInventory, BIInventoryCapacity, BIInventoryCapacityState,
+                        BIProjectionState, BIUploadDay)
 from .config import get_settings
 from .db import EmployeeOrgMonth, Workspace
 
@@ -55,6 +56,43 @@ def collect(db):
 def counts(db):
     ready(db)
     return dict(db.execute(select(BIInventory.workspace_id, BIInventory.file_count)).all())
+
+
+def knowledge_inventory(db, scope=''):
+    from .service import workspace_level
+
+    projection = ready(db)
+    workspaces = spaces(db)
+    departments = {}
+    if scope == 'rd_system':
+        org = EmployeeOrgMonth
+        month = db.scalar(select(func.max(org.month)).where(org.details_ready.is_(True), org.is_rd_system.is_(True)))
+        members = db.scalars(select(org.department_name).where(org.month == month, org.details_ready.is_(True),
+                            org.is_rd_system.is_(True), org.department_name != '').distinct()).all()
+        if not members:
+            raise HTTPException(503, '研发部门归属尚未就绪，请稍后重试。')
+        departments = {name: [] for name in sorted(members)}
+        workspaces = {key: row for key, row in workspaces.items()
+                      if row.owner_department_name in departments and workspace_level(row.name) != 'I'}
+    state = db.get(BIInventoryCapacityState, 1)
+    capacity_ready = bool(state and state.complete and state.baseline_id == projection.baseline_id)
+    rows = db.execute(select(Workspace.workspace_id, BIInventory.file_count, BIInventoryCapacity.known_count,
+                             BIInventoryCapacity.size_bytes)
+                      .outerjoin(BIInventory, BIInventory.workspace_id == Workspace.workspace_id)
+                      .outerjoin(BIInventoryCapacity, BIInventoryCapacity.workspace_id == Workspace.workspace_id)
+                      .where(Workspace.workspace_id.in_(workspaces))).all()
+    for key, files, known, size in rows:
+        workspace = workspaces[key]
+        department = workspace.owner_department_name.strip()
+        if department in ('未映射', '未登记归属'):
+            department = ''
+        departments.setdefault(department, []).append({
+            'id': key, 'name': workspace.name, 'files': files or 0, 'known': known or 0,
+            'bytes': str(size or 0) if known or not files else None,
+        })
+    return {'capacity_ready': capacity_ready,
+            'departments': [{'id': name, 'name': name or '未登记归属', 'libraries': libraries}
+                            for name, libraries in departments.items()]}
 
 
 def rd_dashboard_progress(db, year, month):

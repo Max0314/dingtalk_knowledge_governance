@@ -136,6 +136,28 @@ class BIInventory(Base):
     undated_count: Mapped[int] = mapped_column(BigInteger, default=0)
 
 
+class BIInventoryCapacityFact(Base):
+    __tablename__ = 'kg_bi_capacity_fact'
+    node_id: Mapped[str] = mapped_column(id_string(), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(id_string())
+    size_bytes: Mapped[int] = mapped_column(BigInteger)
+
+
+class BIInventoryCapacity(Base):
+    __tablename__ = 'kg_bi_capacity'
+    workspace_id: Mapped[str] = mapped_column(id_string(), primary_key=True)
+    known_count: Mapped[int] = mapped_column(BigInteger)
+    size_bytes: Mapped[int] = mapped_column(BigInteger)
+
+
+class BIInventoryCapacityState(Base):
+    __tablename__ = 'kg_bi_capacity_state'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    baseline_id: Mapped[str] = mapped_column(String(64))
+    cursor: Mapped[str] = mapped_column(id_string(), default='')
+    complete: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
 class BIStatPartition(Base):
     __tablename__ = "kg_bi_partition"
     partition_key: Mapped[str] = mapped_column(id_string(160), primary_key=True)

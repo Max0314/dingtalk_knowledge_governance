@@ -429,6 +429,7 @@ async function renderTreeSection(st=analysisState()){
     actions.forEach(button=>{button.disabled=false});
     explorerFeedback(status);
   });
+  void loadKnowledgeInventory(st.scope);
   return true;
 }
 
@@ -447,8 +448,13 @@ async function increments({local=false}={}){
         </section><section class="card kg-panel kg-distribution"><div class="kg-panel-heading"><div><h2 id="kg-rank-title" tabindex="-1">分布</h2><p id="kg-rank-scope"></p></div>
           <div class="kg-rank-tools"><label class="kg-sort">分布口径<select class="input" id="kg-rank-meaning"><option value="owner">按库所属部门</option><option value="uploader">按上传人所属部门</option></select></label>
           <label class="kg-sort">排序<select class="input" id="kg-rows-order"><option value="total">新增总量</option><option value="routine">日常新增</option><option value="bulk">批量导入</option></select></label></div></div><div id="kg-breakdown"></div></section></div></div>
-      <p class="kg-explorer-feedback" id="kg-analysis-feedback" role="status" hidden></p>`,dashboardTabs('increments'));
+      <p class="kg-explorer-feedback" id="kg-analysis-feedback" role="status" hidden></p>
+      <section class="kg-inventory" id="knowledge-inventory" aria-labelledby="kg-inventory-title">
+        <header class="kg-panel-heading"><div><h2 id="kg-inventory-title">知识库盘点</h2><p>当前存量 · 按知识库归属</p></div></header>
+        <p class="kg-explorer-feedback" data-inventory-status role="status" hidden></p><div data-inventory-content></div>
+      </section>`,dashboardTabs('increments'));
     analysisControls(analysisState());
+    void loadKnowledgeInventory(analysisState().scope);
   }
   return renderTreeSection();
 }

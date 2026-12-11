@@ -8,8 +8,9 @@ from datetime import timezone
 from decimal import Decimal
 from sqlalchemy import delete, event, func, inspect, or_, select, tuple_
 from sqlalchemy.orm import Session
-from .bi_models import (BIDirtyNode, BIDirtyScope, BIFileFact, BIInventory, BIProjectionState, FileInventoryVersion,
-                        BIQualityMonth, BIUploadDay)
+from .bi_models import (BIDirtyNode, BIDirtyScope, BIFileFact, BIInventory, BIInventoryCapacity,
+                        BIInventoryCapacityFact, BIInventoryCapacityState, BIProjectionState,
+                        BIQualityMonth, BIUploadDay, FileInventoryVersion)
 from .bi_push_contract import canonical, empty_quality
 from .bi_snapshot import CST, SnapshotUnavailable, local_day
 from .config import get_settings
@@ -17,7 +18,8 @@ from .db import Document, HistoricalFileNode, ReviewInstance, Workspace, utcnow
 from .metrics import primary_snapshot_id
 
 _installed = False
-WATCHED = {"workspace_id", "source_creator_key", "source_creator_kind", "uploader_key", "source_created_at", "is_deleted", "is_folder"}
+WATCHED = {"workspace_id", "source_creator_key", "source_creator_kind", "uploader_key", "source_created_at",
+           "is_deleted", "is_folder", "_legacy_size", "size_bytes"}
 Q_MAP = {"reviewedDocumentCount": "reviewed_count", "scoredDocumentCount": "scored_count", "passCount": "pass_count", "manualReviewCount": "manual_count", "returnCount": "return_count", "scoreSum": "score_sum"}
 
 
@@ -127,7 +129,7 @@ def _projection_rows(db, ids, baseline):
                     func.row_number().over(partition_by=ReviewInstance.node_id, order_by=(ReviewInstance.created_at.desc(), ReviewInstance.review_instance_id.desc())).label("rn"))
     ranked = ranked.where(ReviewInstance.node_id.in_(ids), ReviewInstance.review_scope == "full_content").subquery()
     qualities = {r.node_id: r for r in db.execute(select(ranked).where(ranked.c.rn == 1))}
-    result = {}
+    result, capacities = {}, {}
     for node in ids:
         d, base = docs.get(node), bases.get(node)
         if (d and d.is_deleted) or (base and str(base.node_type).lower() == "folder") or (not base and (not d or d.is_folder)):
@@ -155,7 +157,72 @@ def _projection_rows(db, ids, baseline):
             when = q.created_at.replace(tzinfo=q.created_at.tzinfo or timezone.utc).astimezone(CST)
             row["quality"] = {"month": when.strftime("%Y-%m"), **fields}
         result[node] = row
-    return result
+        if d and not d.is_folder and d.size > 0:
+            capacities[node] = (ws, d.size)
+    return result, capacities
+
+
+def apply_capacity(db, ids, capacities):
+    old = {row.node_id: (row.workspace_id, row.size_bytes) for row in db.scalars(
+        select(BIInventoryCapacityFact).where(BIInventoryCapacityFact.node_id.in_(ids)))}
+    changes = defaultdict(lambda: {'known_count': 0, 'size_bytes': 0})
+    writes, removals = [], []
+    for node in ids:
+        prior, current = old.get(node), capacities.get(node)
+        if prior == current:
+            continue
+        if prior is not None:
+            workspace, size = prior
+            changes[(workspace,)]['known_count'] -= 1
+            changes[(workspace,)]['size_bytes'] -= size
+        if current is None:
+            removals.append(node)
+            continue
+        workspace, size = current
+        changes[(workspace,)]['known_count'] += 1
+        changes[(workspace,)]['size_bytes'] += size
+        writes.append({'node_id': node, 'workspace_id': workspace, 'size_bytes': size})
+    table = BIInventoryCapacityFact.__table__
+    if writes:
+        stmt = _insert_for(db, table, writes)
+        incoming = stmt.inserted if db.bind.dialect.name == 'mysql' else stmt.excluded
+        updates = {key: incoming[key] for key in ('workspace_id', 'size_bytes')}
+        db.execute(stmt.on_duplicate_key_update(**updates) if db.bind.dialect.name == 'mysql' else
+                   stmt.on_conflict_do_update(index_elements=['node_id'], set_=updates))
+    if removals:
+        db.execute(delete(table).where(table.c.node_id.in_(removals)))
+    _counter_upsert(db, BIInventoryCapacity, changes, ['workspace_id'], ['known_count', 'size_bytes'])
+
+
+def seed_capacity_slice(db, limit=500):
+    """Initialize from local metadata once; callers hold the regular publisher lock."""
+    projection = db.get(BIProjectionState, 1)
+    if not projection or not projection.seed_complete or primary_snapshot_id(db) != projection.baseline_id:
+        return None
+    state = db.get(BIInventoryCapacityState, 1)
+    if state is None:
+        state = BIInventoryCapacityState(id=1, baseline_id=projection.baseline_id, cursor='')
+        db.add(state)
+    if state.baseline_id != projection.baseline_id:
+        raise SnapshotUnavailable('capacity_baseline_changed')
+    if state.complete:
+        return True
+    rows = db.execute(select(Document.node_id, Document.size, Document.is_folder, Document.is_deleted)
+                      .where(Document.node_id > state.cursor).order_by(Document.node_id).limit(limit)).all()
+    if not rows:
+        state.complete = True
+        return True
+    sizes = {node: size for node, size, folder, deleted in rows if size and size > 0 and not folder and not deleted}
+    capacities = {}
+    if sizes:
+        for node, payload in db.execute(select(BIFileFact.node_id, BIFileFact.projection_json)
+                                        .where(BIFileFact.node_id.in_(sizes))):
+            fact = json.loads(payload)
+            if fact is not None:
+                capacities[node] = (fact['workspaceId'], sizes[node])
+    apply_capacity(db, [row.node_id for row in rows], capacities)
+    state.cursor = rows[-1].node_id
+    return False
 
 
 def apply_projections(db, projections):
@@ -225,7 +292,8 @@ def seed_slice(db, limit=500):
         state.seed_complete, state.last_projected_at = True, utcnow()
         enqueue(db, BIDirtyScope, {"all"})
         return {"complete": True, "sourceRows": len(a) + len(b), "changedNodes": 0}
-    changed = apply_projections(db, _projection_rows(db, ids, baseline))
+    projections, _ = _projection_rows(db, ids, baseline)
+    changed = apply_projections(db, projections)
     state.seed_cursor, state.last_projected_at = ids[-1], utcnow()
     return {"complete": False, "sourceRows": len(a) + len(b), "changedNodes": changed}
 
@@ -241,7 +309,9 @@ def project_dirty(db, limit=500):
     if primary_snapshot_id(db) != state.baseline_id:
         raise SnapshotUnavailable("baseline_changed")
     ids = [r.node_id for r in rows]
-    changed = apply_projections(db, _projection_rows(db, ids, state.baseline_id))
+    projections, capacities = _projection_rows(db, ids, state.baseline_id)
+    changed = apply_projections(db, projections)
+    apply_capacity(db, ids, capacities)
     for r in rows:
         db.execute(delete(BIDirtyNode).where(BIDirtyNode.node_id == r.node_id, BIDirtyNode.generation == r.generation))
     if changed:

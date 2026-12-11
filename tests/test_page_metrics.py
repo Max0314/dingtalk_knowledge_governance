@@ -6,8 +6,8 @@ from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
 from app import bi_projection, metrics, page_metrics
-from app.bi_models import BIIdentityMonth, BIDirtyScope
-from app.bi_projection import seed_slice, project_dirty
+from app.bi_models import BIIdentityMonth, BIInventoryCapacityState, BIDirtyScope
+from app.bi_projection import seed_capacity_slice, seed_slice, project_dirty
 from app.config import Settings
 from app.db import Base, Document, EmployeeOrgMonth, HistoricalFileNode, HistoricalSnapshot, Workspace
 from app.org_month_cache import prepare_month
@@ -68,6 +68,54 @@ def test_production_statistics_use_preaggregates_and_keep_cst_dedup(local):
         assert metrics.increments_tree(db, month='2026-11', scope='rd_system')['rows'][0]['key'] == '2026-11-01'
     event.remove(bind, 'before_cursor_execute', record)
     assert not any('from documents' in q or 'from historical_file_nodes' in q for q in statements)
+
+
+def test_inventory_scope_capacity_checkpoint_and_size_only_deltas(local):
+    sessions, bind = local
+    with sessions.begin() as db:
+        db.get(Workspace, 'personal').owner_department_name = 'New'
+        table = Document.__table__
+        db.execute(table.update().where(table.c.node_id == 'base').values(size=-1, size_bytes=3_000_000_012))
+        db.get(Document, 'own').size = 256
+        assert seed_capacity_slice(db, limit=1) is False
+    with sessions.begin() as db:
+        assert db.get(BIInventoryCapacityState, 1).cursor == 'base'
+        assert page_metrics.knowledge_inventory(db)['capacity_ready'] is False
+        assert page_metrics.knowledge_inventory(db, 'rd_system')['departments'][0]['libraries'][0]['bytes'] == '3000000012'
+        assert project_dirty(db)['changedNodes'] == 0
+    while True:
+        with sessions.begin() as db:
+            if seed_capacity_slice(db, limit=1):
+                break
+    statements = []
+    def record(conn, cursor, sql, *args):
+        statements.append(sql.lower())
+    event.listen(bind, 'before_cursor_execute', record)
+    try:
+        with sessions() as db:
+            assert seed_capacity_slice(db, limit=1) is True
+            all_libraries = page_metrics.knowledge_inventory(db)
+            rd = page_metrics.knowledge_inventory(db, 'rd_system')
+    finally:
+        event.remove(bind, 'before_cursor_execute', record)
+    assert not any('from documents' in sql or 'from historical_file_nodes' in sql for sql in statements)
+    assert all_libraries['capacity_ready'] and rd['capacity_ready']
+    assert {row['id']: row['bytes'] for dept in all_libraries['departments'] for row in dept['libraries']} == {
+        'good': '3000000012', 'personal': '256'}
+    assert rd['departments'] == [{'id': 'New', 'name': 'New', 'libraries': [
+        {'id': 'good', 'name': 'C-Synthetic', 'files': 3, 'known': 1, 'bytes': '3000000012'}]}]
+
+    with sessions.begin() as db:
+        db.get(Document, 'base').size = 0
+        db.get(Document, 'nov').size = 512
+    with sessions.begin() as db:
+        assert project_dirty(db)['changedNodes'] == 0
+    with sessions.begin() as db:
+        db.get(Document, 'nov').is_deleted = True
+    with sessions.begin() as db:
+        assert project_dirty(db)['changedNodes'] == 1
+        assert page_metrics.knowledge_inventory(db, 'rd_system')['departments'][0]['libraries'] == [
+            {'id': 'good', 'name': 'C-Synthetic', 'files': 2, 'known': 0, 'bytes': None}]
 
 
 def test_increment_distribution_matches_filtered_trend(local):

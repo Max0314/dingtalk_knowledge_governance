@@ -31,7 +31,7 @@ from .performance import measure_refresh
 
 # Explicit allowlist: adding a route never implicitly enables its caching.
 ENDPOINTS = {
-    "dashboard", "metrics_monthly", "metrics_coverage", "metrics_increments_tree",
+    "dashboard", "metrics_monthly", "metrics_coverage", "metrics_increments_tree", "metrics_knowledge_inventory",
     "metrics_workspace_months", "uploader_months_api", "uploaders_api",
     "uploader_detail_api", "uploader_breakdown_api", "org_rollup_api",
     "departments_api", "baseline_folders", "baseline_files", "files_unified",
@@ -50,7 +50,7 @@ _executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="kg-read-cache"
 _registry = {}
 _stop = threading.Event()
 _maintenance = None
-INTERNAL_SOURCES = {"file_inventory"}
+INTERNAL_SOURCES = {"file_inventory", "metrics_knowledge_inventory"}
 
 
 def _ttl(name):

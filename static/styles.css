@@ -303,6 +303,51 @@ b{font-weight:600}
 .kg-operation-detail summary{cursor:pointer;font-weight:650;color:#223e52}
 .kg-operation-detail[open] summary{margin-bottom:12px}
 
+/* Knowledge inventory stays inside the dashboard and shares its scope. */
+.kg-inventory{margin-top:26px}
+.kg-inventory > .kg-panel-heading h2{font-size:22px}
+.kg-inventory [hidden]{display:none}
+.kg-inventory-totals .card{min-width:0;border-radius:13px;border-color:var(--kg-edge)}
+.kg-inventory-totals .metric-value{color:#182f40;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.kg-inventory-layout{display:grid;grid-template-columns:minmax(240px,.76fr) minmax(0,1.3fr);align-items:start;gap:15px}
+.kg-inventory-layout h3{margin:0 0 4px;font-size:16px;color:#1d3344}
+.kg-inventory-sort{display:flex;align-items:center;gap:6px;color:#586b7e;font-size:12px}
+.kg-inventory-sort .input{min-height:32px;font-size:12px}
+[data-inventory-departments]{display:grid;gap:5px}
+.kg-inventory-dept{display:grid;gap:4px;min-width:0;width:100%;padding:8px 10px;border:1px solid transparent;border-radius:9px;background:transparent;color:#203747;font:inherit;text-align:left;cursor:pointer}
+.kg-inventory-dept:hover,.kg-inventory-dept[aria-pressed=true]{background:var(--kg-soft)}
+.kg-inventory-dept[aria-pressed=true]{border-color:#82c7ba;color:#125950}
+.kg-inventory-dept-heading{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.kg-inventory-dept-heading strong{overflow-wrap:anywhere}
+.kg-inventory-dept-heading b{white-space:nowrap;font-variant-numeric:tabular-nums}
+.kg-inventory-dept-metrics,.kg-inventory-label,.kg-inventory-pagination{color:#54687a;font-size:12px}
+.kg-inventory-track{height:4px;background:#e3eef0;border-radius:4px;overflow:hidden}
+.kg-inventory-track>span{display:block;height:100%;background:var(--kg-accent);border-radius:inherit}
+.kg-inventory-composition{margin-bottom:13px}
+.kg-inventory-label{margin:0 0 5px}
+.kg-inventory-stack{display:flex;gap:2px;height:9px;overflow:hidden;border-radius:4px}
+.kg-inventory-stack span{flex-basis:0}
+.kg-inventory-color-one{background:var(--kg-accent)}
+.kg-inventory-color-two{background:#668bc5}
+.kg-inventory-color-three{background:#8fa8ce}
+.kg-inventory-color-other{background:#bfcbda}
+.kg-inventory-legend{display:flex;gap:5px 12px;flex-wrap:wrap;margin:6px 0 0;padding:0;list-style:none;color:#526779;font-size:11px}
+.kg-inventory-legend span{display:inline-block;width:7px;height:7px;border-radius:2px;margin-right:4px}
+.kg-inventory-table th,.kg-inventory-table td{padding:7px 5px}
+.kg-inventory-library{display:grid;grid-template-columns:auto minmax(0,1fr);gap:7px;align-items:baseline;overflow-wrap:anywhere}
+.kg-inventory-table td small{display:block;color:#586b7e;font-size:11px}
+.kg-inventory-rank{min-width:2ch;color:#586b7e;font-size:11px;font-variant-numeric:tabular-nums}
+.kg-inventory-table .num{white-space:nowrap;font-variant-numeric:tabular-nums}
+.kg-inventory-table th button{border:0;background:none;color:inherit;font:inherit;padding:3px 0;cursor:pointer}
+.kg-inventory-table th[aria-sort] button{color:#086a61;font-weight:700}
+.kg-inventory-pagination{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-top:11px}
+@media(max-width:1040px){.kg-inventory-layout{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:530px){
+  .kg-inventory-totals{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .kg-inventory-totals .card:last-child{grid-column:1/-1}
+  .kg-inventory-table th,.kg-inventory-table td{font-size:12px;padding-inline:4px}
+}
+
 @media(max-width:1220px){.kg-analysis-grid{grid-template-columns:1fr}.kg-distribution-table{max-height:350px}}
 @media(max-width:990px){.kg-overview-grid{grid-template-columns:1fr}.page-shell{padding:20px 20px 40px}}
 @media(max-width:650px){

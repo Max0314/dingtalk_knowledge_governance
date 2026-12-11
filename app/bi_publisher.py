@@ -16,7 +16,7 @@ from sqlalchemy import delete, select, text, update
 from .api_usage import LOCAL_WAIT_CODES
 from .bi_models import BIDirtyScope, BIProjectionState, BIPushOutbox, BIPushPayload, BIPushState
 from .bi_materialize import dirty_plan, month_inputs, publish_partitions, read_meta
-from .bi_projection import enqueue, install_change_hooks, project_dirty, seed_slice
+from .bi_projection import enqueue, install_change_hooks, project_dirty, seed_capacity_slice, seed_slice
 from .bi_push import RemoteClient, RemoteFailure, claim_frame, finish_frame, prepare_identities, queue_current
 from .bi_push_contract import canonical, partition_manifest, state_hash
 from .bi_snapshot import SnapshotUnavailable
@@ -216,7 +216,8 @@ def run():
         return
     init_db()
     remote = RemoteClient(settings)
-    next_build = next_status = next_cleanup = 0.0
+    next_build = next_status = next_cleanup = next_capacity_seed = 0.0
+    capacity_complete = False
     page_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='kg-page-identities')
     page_future, next_page = None, 0.0
     while True:
@@ -265,6 +266,16 @@ def run():
                         with SessionLocal.begin() as db:
                             cleanup_outbox(db)
                         next_cleanup = now + 3600
+                    if not capacity_complete and now >= next_capacity_seed:
+                        try:
+                            with SessionLocal.begin() as db:
+                                seeded = seed_capacity_slice(db)
+                            capacity_complete = seeded is True
+                            if capacity_complete:
+                                logger.info('Knowledge inventory capacity initialized')
+                        except Exception as exc:
+                            logger.warning('Knowledge inventory capacity initialization deferred: %s', type(exc).__name__)
+                            next_capacity_seed = time.monotonic() + 60
         except Exception as exc:
             logger.warning("BI publisher deferred: %s", getattr(exc, "code", None) or (str(exc) if isinstance(exc, SnapshotUnavailable) else type(exc).__name__))
             next_build = max(next_build, time.monotonic() + 60)
