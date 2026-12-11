@@ -327,7 +327,7 @@ def distribution_rows(buckets, workspace_groups=False):
 def increments_tree(db: Session, year: str = "", month: str = "", department: str = "",
                     biz_group: str = "", person: str = "", scope: str = "", group_by: str = "",
                     owner_department: str = "", workspace_id: str = "", day: str = "",
-                    include_scores: bool = True, exact_org: bool = False) -> dict[str, Any]:
+                    include_scores: bool = True, exact_org: bool = False, levels: int | None = None) -> dict[str, Any]:
     """Year -> month -> day drill over the cached increment counters.
 
     ``rd_system`` is a knowledge-base ownership scope.  Uploader organization
@@ -335,10 +335,11 @@ def increments_tree(db: Session, year: str = "", month: str = "", department: st
     whether a department-owned knowledge base enters the scope.
     """
     from . import page_metrics
+    from .service import workspace_level, workspace_level_selected
     if page_metrics.enabled():
         return page_metrics.increments_tree(db, year=year, month=month, department=department, biz_group=biz_group,
                                             person=person, scope=scope, group_by=group_by, owner_department=owner_department,
-                                            workspace_id=workspace_id, day=day, include_scores=include_scores, exact_org=exact_org)
+                                            workspace_id=workspace_id, day=day, include_scores=include_scores, exact_org=exact_org, levels=levels)
     data = collected(db)
     robots = data["robots"]
     creators: set[str] | None = None
@@ -356,9 +357,13 @@ def increments_tree(db: Session, year: str = "", month: str = "", department: st
         parts = [part for part in (department, biz_group, person) if part]
         filter_label = " / ".join(parts) + f"（{len(picked)} 人）"
     workspace_lookup = {}
-    if group_by or owner_department or scope == "rd_system":
+    if group_by or owner_department or scope == "rd_system" or levels is not None:
         workspace_lookup = {w.workspace_id: w for w in db.scalars(select(Workspace).where(Workspace.is_active.is_(True)))}
+        workspace_lookup = {key: workspace for key, workspace in workspace_lookup.items()
+                            if workspace_level_selected(workspace_level(workspace.name), levels, scope)}
     workspace_ids = None
+    if levels is not None:
+        workspace_ids = set(workspace_lookup)
     if scope == "rd_system":
         latest_scope_month = db.scalar(select(func.max(EmployeeOrgMonth.month))) or ""
         if not latest_scope_month:
@@ -372,9 +377,8 @@ def increments_tree(db: Session, year: str = "", month: str = "", department: st
         ).all())
         if not rd_departments:
             raise OrganizationScopeCacheMissingError([latest_scope_month])
-        from .service import workspace_level
         workspace_ids = {key for key, workspace in workspace_lookup.items()
-                         if workspace.owner_department_name in rd_departments and workspace_level(workspace.name) != "I"}
+                         if workspace.owner_department_name in rd_departments}
     if owner_department:
         owner_ids = {key for key, workspace in workspace_lookup.items()
                      if (workspace.owner_department_name or "未登记归属") == owner_department}

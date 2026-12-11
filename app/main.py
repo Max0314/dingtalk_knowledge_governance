@@ -18,7 +18,7 @@ from .config import get_settings
 from .db import Document, EmployeeMap, HistoricalFileNode, ModelConfig, Notification, ReviewInstance, ReviewJob, ScoringRuleConfig, ScoringRuleConfigHistory, SessionLocal, SyncRun, Workspace, WorkspaceRole, init_db
 from .integrations import BiCenterClient, DingtalkClient, IntegrationError, model_connection_check
 from .scoring import RULE_VERSION, catalog_dict, effective_config
-from .service import WORKSPACE_LEVEL_LABELS, document_dict, review_dict, seed_demo, workspace_dict, workspace_level
+from .service import ALL_WORKSPACE_LEVELS, WORKSPACE_LEVEL_LABELS, document_dict, review_dict, seed_demo, workspace_dict, workspace_level
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -295,9 +295,11 @@ def metrics_monthly(year: str = Query(default="", pattern=r"^$|^\d{4}$"), db: Se
 
 
 @app.get('/api/v1/metrics/knowledge-inventory')
-def metrics_knowledge_inventory(scope: str = Query(default='', pattern=r'^$|^rd_system$'), db: Session = Depends(db_session)):
+def metrics_knowledge_inventory(scope: str = Query(default='', pattern=r'^$|^rd_system$'),
+                                levels: int | None = Query(default=None, ge=0, le=ALL_WORKSPACE_LEVELS),
+                                db: Session = Depends(db_session)):
     from . import page_metrics
-    return page_metrics.knowledge_inventory(db, scope)
+    return page_metrics.knowledge_inventory(db, scope, levels)
 
 
 @app.get("/api/v1/metrics/coverage")
@@ -310,6 +312,7 @@ def metrics_increments_tree(year: str = Query(default="", pattern=r"^$|^\d{4}$")
                             month: str = Query(default="", pattern=r"^$|^\d{4}-\d{2}$"),
                             day: str = Query(default="", pattern=r"^$|^\d{4}-\d{2}-\d{2}$"),
                             scope: str = Query(default="", pattern=r"^$|^rd_system$"),
+                            levels: int | None = Query(default=None, ge=0, le=ALL_WORKSPACE_LEVELS),
                             group_by: str = Query(default="", pattern=r"^(?:owner|uploader)?$"),
                             owner_department: str = Query(default="", max_length=255),
                             workspace_id: str = Query(default="", max_length=128),
@@ -324,7 +327,7 @@ def metrics_increments_tree(year: str = Query(default="", pattern=r"^$|^\d{4}$")
                                         biz_group=biz_group, person=person, scope=scope,
                                         group_by=group_by, owner_department=owner_department,
                                         workspace_id=workspace_id, day=day if month and day.startswith(month + "-") else "",
-                                        include_scores=include_scores, exact_org=exact_org)
+                                        include_scores=include_scores, exact_org=exact_org, levels=levels)
     except metrics.OrganizationScopeCacheMissingError as exc:
         raise HTTPException(status_code=409, detail={
             "code": "organization_scope_cache_missing",
@@ -642,6 +645,7 @@ def search_nodes(query: str = Query(default="", max_length=140),
                  date_from: str = Query(default="", pattern=r"^$|^\d{4}-\d{2}-\d{2}$"),
                  date_to: str = Query(default="", pattern=r"^$|^\d{4}-\d{2}-\d{2}$"),
                  scope: str = Query(default="", pattern=r"^$|^rd_system$"),
+                 levels: int | None = Query(default=None, ge=0, le=ALL_WORKSPACE_LEVELS),
                  owner: str = Query(default="", max_length=255), uploader_department: str = Query(default="", max_length=255),
                  biz_group: str = Query(default="", max_length=255), employee: str = Query(default="", max_length=128),
                  uploader: str = Query(default="", max_length=128), cursor: str = Query(default="", max_length=2048),
@@ -651,7 +655,7 @@ def search_nodes(query: str = Query(default="", max_length=140),
     return search(db, query=query.strip(), kind=kind, workspace_id=workspace_id, folder=folder,
                   year=year, month=month, day=day, date_from=date_from, date_to=date_to, scope=scope,
                   owner=owner, uploader_department=uploader_department, biz_group=biz_group, employee=employee,
-                  uploader=uploader.strip(), cursor=cursor, previous=previous, limit=limit)
+                  uploader=uploader.strip(), cursor=cursor, previous=previous, limit=limit, levels=levels)
 
 
 @app.get("/api/v1/search/uploaders")

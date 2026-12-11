@@ -60,11 +60,19 @@ def _at_or_after(value: str, cutoff: str) -> bool:
 # 与「知识库管理」页的分类标签同一口径；两处共用这一个实现。
 WORKSPACE_LEVEL_PATTERN = re.compile(r"^([CDPIcdpi])[\-_—－]")
 WORKSPACE_LEVEL_LABELS = {"C": "C-公司级", "D": "D-部门级", "P": "P-项目级", "I": "I-个人级"}
+WORKSPACE_LEVEL_BITS = {"C": 1, "D": 2, "P": 4, "I": 8, "其他": 16}
+ALL_WORKSPACE_LEVELS = sum(WORKSPACE_LEVEL_BITS.values())
 
 
 def workspace_level(name: str) -> str:
     match = WORKSPACE_LEVEL_PATTERN.match((name or "").strip())
     return match.group(1).upper() if match else "其他"
+
+
+def workspace_level_selected(level: str, levels: int | None, scope: str = '') -> bool:
+    if levels is None:
+        return scope != 'rd_system' or level != 'I'
+    return bool(levels & WORKSPACE_LEVEL_BITS[level])
 
 
 def review_excluded_levels(settings: Settings) -> set[str]:

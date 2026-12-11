@@ -16,7 +16,7 @@ from .bi_models import BIIdentityMonth
 from .bi_snapshot import local_day
 from .db import Document, EmployeeMap, EmployeeOrgMonth, HistoricalFileNode, HistoricalSnapshot, ReviewInstance, Workspace
 from .page_metrics import enabled as use_projected_statistics
-from .service import workspace_level, workspace_name_is_ignored
+from .service import workspace_level, workspace_level_selected, workspace_name_is_ignored
 from .config import get_settings
 
 
@@ -148,14 +148,14 @@ def _parent_paths(db, snapshot, seeds):
 
 
 def search(db, *, query, kind, workspace_id, folder, year, month, day, date_from, date_to, scope,
-           owner, uploader_department, biz_group, employee, uploader, cursor, previous, limit):
+           owner, uploader_department, biz_group, employee, uploader, cursor, previous, limit, levels=None):
     first, last = date_window(year, month, day, date_from, date_to)
     marker = _decode_cursor(cursor) if cursor else None
     previous = bool(previous and marker)
     spaces = _workspace_map(db)
     scoped = {key: ws for key, ws in spaces.items()
               if (not workspace_id or workspace_id == key) and (not owner or (ws.owner_department_name or "未登记归属") == owner)
-              and (scope != "rd_system" or workspace_level(ws.name) != "I")}
+              and workspace_level_selected(workspace_level(ws.name), levels, scope)}
     if not scoped:
         return {"items": [], "next_cursor": "", "previous_cursor": ""}
     snapshot = metrics.primary_snapshot_id(db) if use_projected_statistics() else metrics.uploader_snapshot_id(db) or metrics.primary_snapshot_id(db)

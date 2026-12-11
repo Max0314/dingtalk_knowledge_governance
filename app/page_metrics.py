@@ -58,11 +58,15 @@ def counts(db):
     return dict(db.execute(select(BIInventory.workspace_id, BIInventory.file_count)).all())
 
 
-def knowledge_inventory(db, scope=''):
-    from .service import workspace_level
+def knowledge_inventory(db, scope='', levels=None):
+    from .service import workspace_level, workspace_level_selected
 
     projection = ready(db)
-    workspaces = spaces(db)
+    workspaces = {}
+    for key, workspace in spaces(db).items():
+        level = workspace_level(workspace.name)
+        if workspace_level_selected(level, levels, scope):
+            workspaces[key] = (workspace, level)
     departments = {}
     if scope == 'rd_system':
         org = EmployeeOrgMonth
@@ -72,8 +76,8 @@ def knowledge_inventory(db, scope=''):
         if not members:
             raise HTTPException(503, '研发部门归属尚未就绪，请稍后重试。')
         departments = {name: [] for name in sorted(members)}
-        workspaces = {key: row for key, row in workspaces.items()
-                      if row.owner_department_name in departments and workspace_level(row.name) != 'I'}
+        workspaces = {key: (workspace, level) for key, (workspace, level) in workspaces.items()
+                      if workspace.owner_department_name in departments}
     state = db.get(BIInventoryCapacityState, 1)
     capacity_ready = bool(state and state.complete and state.baseline_id == projection.baseline_id)
     rows = db.execute(select(Workspace.workspace_id, BIInventory.file_count, BIInventoryCapacity.known_count,
@@ -81,18 +85,23 @@ def knowledge_inventory(db, scope=''):
                       .outerjoin(BIInventory, BIInventory.workspace_id == Workspace.workspace_id)
                       .outerjoin(BIInventoryCapacity, BIInventoryCapacity.workspace_id == Workspace.workspace_id)
                       .where(Workspace.workspace_id.in_(workspaces))).all()
+    personal = []
     for key, files, known, size in rows:
-        workspace = workspaces[key]
+        workspace, level = workspaces[key]
+        library = {'id': key, 'name': workspace.name, 'files': files or 0, 'known': known or 0,
+                   'bytes': str(size or 0) if known or not files else None}
+        if level == 'I' and levels is not None:
+            personal.append(library)
+            continue
         department = workspace.owner_department_name.strip()
         if department in ('未映射', '未登记归属'):
             department = ''
-        departments.setdefault(department, []).append({
-            'id': key, 'name': workspace.name, 'files': files or 0, 'known': known or 0,
-            'bytes': str(size or 0) if known or not files else None,
-        })
-    return {'capacity_ready': capacity_ready,
-            'departments': [{'id': name, 'name': name or '未登记归属', 'libraries': libraries}
-                            for name, libraries in departments.items()]}
+        departments.setdefault(department, []).append(library)
+    groups = [{'id': name, 'name': name or '未登记归属', 'libraries': libraries}
+              for name, libraries in departments.items()]
+    if personal:
+        groups.append({'id': 'level:I', 'name': '个人知识库', 'libraries': personal})
+    return {'capacity_ready': capacity_ready, 'departments': groups}
 
 
 def rd_dashboard_progress(db, year, month):
@@ -257,13 +266,15 @@ def department_rollup(db, month=''):
 
 
 def increments_tree(db, year='', month='', department='', biz_group='', person='', scope='', group_by='',
-                    owner_department='', workspace_id='', day='', include_scores=True, exact_org=False):
+                    owner_department='', workspace_id='', day='', include_scores=True, exact_org=False, levels=None):
     import json
     from .metrics import collected, distribution_key, distribution_rows, PERSON_DAY_BULK_MIN
     from .bi_models import BIFileFact
     from .db import ReviewInstance
-    from .service import workspace_level
+    from .service import workspace_level, workspace_level_selected
     data, names = collected(db), spaces(db)
+    names = {key: workspace for key, workspace in names.items()
+             if workspace_level_selected(workspace_level(workspace.name), levels, scope)}
     rd = defaultdict(set)
     if scope == 'rd_system':
         for m, dept in db.execute(select(EmployeeOrgMonth.month, EmployeeOrgMonth.department_name).where(EmployeeOrgMonth.is_rd_system.is_(True)).distinct()):
@@ -277,8 +288,6 @@ def increments_tree(db, year='', month='', department='', biz_group='', person='
         if owner_department and (workspace.owner_department_name or '未登记归属') != owner_department:
             return False
         if scope == 'rd_system':
-            if workspace_level(workspace.name) == 'I':
-                return False
             if row_day[:7] not in rd:
                 missing.add(row_day[:7])
                 return False

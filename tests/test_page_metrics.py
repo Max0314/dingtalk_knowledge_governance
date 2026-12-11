@@ -118,6 +118,38 @@ def test_inventory_scope_capacity_checkpoint_and_size_only_deltas(local):
             {'id': 'good', 'name': 'C-Synthetic', 'files': 2, 'known': 0, 'bytes': None}]
 
 
+def test_workspace_levels_filter_stock_increments_and_document_drill(local):
+    from app.document_search import search
+    sessions, _ = local
+    with sessions.begin() as db:
+        db.get(Workspace, 'personal').owner_department_name = 'New'
+        db.get(Document, 'own').size = 256
+        db.add(Workspace(workspace_id='unassigned', name='I-未登记', owner_department_name=''))
+        db.flush()
+        db.add(Document(node_id='unassigned-file', workspace_id='unassigned', name='个人资料', source_created_at='2026-11-03', size=512))
+    with sessions.begin() as db:
+        project_dirty(db)
+    other_levels = 23
+    personal_level = 8
+    with sessions() as db:
+        default_groups = page_metrics.knowledge_inventory(db, levels=other_levels)['departments']
+        personal_groups = page_metrics.knowledge_inventory(db, levels=personal_level)['departments']
+        rd_groups = page_metrics.knowledge_inventory(db, 'rd_system', other_levels | personal_level)['departments']
+        assert [library['id'] for group in default_groups for library in group['libraries']] == ['good']
+        assert len(personal_groups) == 1 and personal_groups[0]['name'] == '个人知识库'
+        assert {library['id']: library['bytes'] for library in personal_groups[0]['libraries']} == {'personal': '256', 'unassigned': '512'}
+        assert [library['id'] for group in rd_groups if group['name'] == '个人知识库' for library in group['libraries']] == ['personal']
+        assert page_metrics.knowledge_inventory(db, levels=0)['departments'] == []
+
+        totals = metrics.increments_tree(db, month='2026-11', scope='rd_system', levels=personal_level, include_scores=False)
+        assert [row['total'] for row in totals['rows']] == [1]
+        assert not metrics.increments_tree(db, month='2026-11', levels=0, include_scores=False)['rows']
+        docs = search(db, query='', kind='file', workspace_id='', folder='', year='', month='2026-11', day='', date_from='', date_to='',
+                      scope='rd_system', owner='', uploader_department='', biz_group='', employee='', uploader='', cursor='',
+                      previous=False, limit=10, levels=personal_level)
+        assert [row['node_id'] for row in docs['items']] == ['own']
+
+
 def test_increment_distribution_matches_filtered_trend(local):
     sessions, _ = local
     with sessions() as db:

@@ -65,10 +65,10 @@ function mountKnowledgeInventory(container, data) {
       ${statCard('知识库', `${nf(total.count)} 个`)}${statCard('文件总数', `${nf(total.files)} 份`)}${statCard('已知总容量', sizeLabel(total.bytes), totalNote)}
     </div>
     <div class="kg-inventory-layout"><section class="card kg-panel">
-      <header class="kg-panel-heading"><div><h3>各部门知识库</h3><p>横条表示已知容量</p></div>
+      <header class="kg-panel-heading"><div><h3>知识库分布</h3><p>横条表示已知容量</p></div>
         <label class="kg-inventory-sort"><span>排序</span><select class="input" data-inventory-department-sort><option value="bytes-desc">容量从高到低</option><option value="bytes-asc">容量从低到高</option><option value="files-desc">文件数从多到少</option><option value="files-asc">文件数从少到多</option><option value="count-desc">库数从多到少</option><option value="count-asc">库数从少到多</option></select></label></header>
       <div data-inventory-departments></div></section>
-    <section class="card kg-panel"><header class="kg-panel-heading"><div><h3>知识库明细</h3><p data-inventory-selection></p></div><button type="button" class="secondary kg-quiet" data-inventory-clear hidden>查看全部部门</button></header>
+    <section class="card kg-panel"><header class="kg-panel-heading"><div><h3>知识库明细</h3><p data-inventory-selection></p></div><button type="button" class="secondary kg-quiet" data-inventory-clear hidden>查看全部知识库</button></header>
       <div data-inventory-composition></div>
       <div class="table-wrap"><table class="data-table kg-inventory-table" aria-label="知识库排行"><thead><tr><th scope="col">知识库</th>
         <th scope="col" class="num"><button type="button" data-inventory-sort="files">文件数 <span aria-hidden="true"></span></button></th>
@@ -153,27 +153,27 @@ function mountKnowledgeInventory(container, data) {
   paintRank();
 }
 
-async function loadKnowledgeInventory(scope = '') {
+async function loadKnowledgeInventory(scope = '', levels = defaultWorkspaceLevels) {
   const section = document.querySelector('#knowledge-inventory');
   if (!section) return;
   const previous = inventoryRequests.get(section);
-  if (previous?.scope === scope && (previous.loaded || previous.controller === navAbort)) return;
-  const request = {scope, controller: navAbort, loaded: false};
+  if (previous?.scope === scope && previous.levels === levels && (previous.loaded || previous.controller === navAbort)) return;
+  const request = {scope, levels, controller: navAbort, loaded: false};
   inventoryRequests.set(section, request);
   const status = section.querySelector('[data-inventory-status]');
   const content = section.querySelector('[data-inventory-content]');
-  const scopeLabel = scope === 'rd_system' ? '研发七部门所属库 · 不含个人库' : '全部已收录库';
-  section.querySelector('header p').textContent = `${scopeLabel} · 当前存量 · 按知识库归属`;
+  const scopeLabel = scope === 'rd_system' ? '研发七部门所属库' : '全部已收录库';
+  section.querySelector('header p').textContent = `${scopeLabel} · ${workspaceLevelSummary(levels)} · 当前存量`;
   content.hidden = true;
   explorerFeedback(status, '正在读取知识库盘点…');
   let error = '';
-  const data = await regionFetch('knowledge-inventory', '/api/v1/metrics/knowledge-inventory?' + new URLSearchParams({scope}), null,
+  const data = await regionFetch('knowledge-inventory', '/api/v1/metrics/knowledge-inventory?' + new URLSearchParams({scope, levels}), null,
     {onError: message => { error = message; }});
   if (!section.isConnected || inventoryRequests.get(section) !== request || request.controller !== navAbort) return;
   if (!data) {
     explorerFeedback(status, error || '暂时无法读取知识库盘点。', () => {
       inventoryRequests.delete(section);
-      void loadKnowledgeInventory(scope);
+      void loadKnowledgeInventory(scope, levels);
     });
     return;
   }

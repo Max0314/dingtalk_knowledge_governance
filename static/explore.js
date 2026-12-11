@@ -1,6 +1,15 @@
 /* Local metadata exploration. The hash records applied filters and drill position. */
 function routeParams(){return new URLSearchParams(location.hash.split('?')[1]||'')}
 
+const workspaceLevelOptions=[[1,'C','公司级'],[2,'D','部门级'],[4,'P','项目级'],[8,'I','个人级'],[16,'','其他']];
+const defaultWorkspaceLevels=23;
+function workspaceLevelMask(value,fallback=defaultWorkspaceLevels){
+  return /^(?:[0-9]|[12]\d|3[01])$/.test(String(value))?Number(value):fallback;
+}
+function workspaceLevelSummary(mask){
+  return workspaceLevelOptions.filter(([bit])=>mask&bit).map(([,code,label])=>code||label).join('、')||'未选等级';
+}
+
 const explorerPositions=new Map();
 const explorerPanels={period:'.kg-chart-details',search:'#kg-search-form .kg-more-filters',analysis:'#kg-analysis-more'};
 let explorerEntrySequence=0;
@@ -87,6 +96,7 @@ function bindFilterChips(host,filters,go){
 
 function analysisState(){
   const params=routeParams(),st=Object.fromEntries(params);
+  st.levels=workspaceLevelMask(st.levels);
   st.period=({all:'all',month:'month',year:'year'})[st.period]||(st.month?'month':'year');
   st.month=st.period==='month'&&/^\d{4}-\d{2}$/.test(st.month||'')?st.month:st.period==='month'?dashboardMonth():'';
   st.year=st.period==='year'&&/^\d{4}$/.test(st.year||'')?st.year:st.period==='year'?dashboardMonth().slice(0,4):'';
@@ -102,7 +112,7 @@ function analysisRoute(st,change){exploreRoute('increments',{...st,...change})}
 
 function analysisQuery(st,override={}){
   const f={...st,...override};
-  return new URLSearchParams({year:f.year||'',month:f.month||'',day:f.day||'',scope:f.scope||'',group_by:f.groupBy,
+  return new URLSearchParams({year:f.year||'',month:f.month||'',day:f.day||'',scope:f.scope||'',levels:workspaceLevelMask(f.levels),group_by:f.groupBy,
     owner_department:f.owner||'',workspace_id:f.ws||'',department:f.dept||'',biz_group:f.group||'',person:f.person||'',
     exact_org:'true',include_scores:'false'});
 }
@@ -120,13 +130,14 @@ function analysisTimeLabel(st){
 function fullAnalysisTime(st){return st.day?`${st.day.slice(0,4)} 年 ${analysisTimeLabel(st)}`:st.year?`${st.year} 年全年`:analysisTimeLabel(st)}
 
 function searchFromAnalysis(st){
-  exploreRoute('documents',{kind:'file',year:st.year,month:st.month,day:st.day,scope:st.scope,owner:st.owner,
+  exploreRoute('documents',{kind:'file',year:st.year,month:st.month,day:st.day,scope:st.scope,levels:st.levels,owner:st.owner,
     ws:st.ws,wsName:st.wsName,dept:st.dept,group:st.group,employee:st.person,personLabel:st.personLabel,backTo:state.analysisView?.appliedHash||location.hash});
 }
 
 function analysisControls(st){
   const current=dashboardMonth(),currentYear=current.slice(0,4),year=st.year||st.month?.slice(0,4)||currentYear;
   const holder=document.querySelector('#analysisFilters');
+  const selectedLevels=workspaceLevelMask(st.levels);
   const crumbs=[drillButton('全部年份','all',st.period==='all')];
   if(st.year||st.month)crumbs.push(drillButton(`${year} 年`,'year',st.period==='year'));
   if(st.month)crumbs.push(drillButton(`${Number(st.month.slice(5))} 月`,'month',!st.day));
@@ -144,7 +155,12 @@ function analysisControls(st){
           <div id="kg-month-grid" class="kg-month-grid"></div><div class="kg-control-foot">
           <button type="button" class="secondary" data-time-preset="year">查看全年</button><button type="button" class="secondary" data-time-preset="current">本月</button>
           <button type="button" class="secondary" data-time-preset="all">全部年份</button></div></div></details>
-      <label class="kg-scope-control"><span>范围</span><select class="input" name="scope" aria-label="统计范围"><option value="">全部已收录库</option><option value="rd_system" ${st.scope?'selected':''}>研发七部门所属库</option></select></label>
+      <label class="kg-scope-control"><span>范围</span><select class="input" name="scope" aria-label="组织范围"><option value="">全部已收录库</option><option value="rd_system" ${st.scope?'selected':''}>研发七部门所属库</option></select></label>
+      <details class="kg-control-popover" id="kg-level-control"><summary><b>统计范围</b><span class="kg-filter-count" aria-label="已选等级">${workspaceLevelOptions.filter(([bit])=>selectedLevels&bit).length}/${workspaceLevelOptions.length}</span></summary>
+        <form class="kg-control-menu kg-level-menu" id="kg-level-form"><fieldset><legend>计入统计的知识库等级</legend>
+          ${workspaceLevelOptions.map(([bit,code,label])=>`<label><input type="checkbox" name="level" value="${bit}" ${selectedLevels&bit?'checked':''}>${code?`${code} · `:''}${label}</label>`).join('')}
+          </fieldset><div class="kg-control-foot"><button type="button" class="kg-inline-link" id="kg-level-default">恢复默认</button>
+          <button type="submit" class="primary">应用</button></div></form></details>
       <details class="kg-control-popover" id="kg-analysis-more"><summary><b>更多筛选</b>${chips.length?`<span class="kg-filter-count">${chips.length}</span>`:''}</summary>
         <form id="kg-analysis-form" class="kg-control-menu kg-more-menu">
           <label class="kg-search-field">库所属部门<select class="input" id="kg-owner-option" name="owner"><option value="">全部部门</option>${st.owner?`<option selected value="${esc(st.owner)}">${esc(st.owner)}</option>`:''}</select></label>
@@ -162,7 +178,7 @@ function analysisControls(st){
   trail.querySelectorAll('[data-time-depth]').forEach(button=>button.onclick=()=>setDepth(button.dataset.timeDepth));
   trail.querySelector('#kg-analysis-back').onclick=()=>setDepth(st.day?'month':st.month?'year':'all');
   bindFilterChips(trail,st,next=>exploreRoute('increments',next));
-  const time=holder.querySelector('#kg-time-control'),more=holder.querySelector('#kg-analysis-more'),picker=holder.querySelector('#kg-picker-year');
+  const time=holder.querySelector('#kg-time-control'),more=holder.querySelector('#kg-analysis-more'),levelControl=holder.querySelector('#kg-level-control'),picker=holder.querySelector('#kg-picker-year');
   const grid=holder.querySelector('#kg-month-grid');
   const drawMonths=()=>{
     const value=picker.value;
@@ -190,19 +206,33 @@ function analysisControls(st){
     if(value==='current')pick('month','',current);
     if(value==='all')pick('all');
   });
-  time.ontoggle=()=>{if(time.open)more.open=false};
+  time.ontoggle=()=>{if(time.open){more.open=false;levelControl.open=false}};
+  levelControl.ontoggle=()=>{if(levelControl.open){time.open=false;more.open=false}};
   let optionsLoaded=false;
   more.ontoggle=()=>{
     if(!more.open)return;
     time.open=false;
+    levelControl.open=false;
     if(!optionsLoaded){optionsLoaded=true;loadWorkspaceOptions('#kg-workspace-option');loadDeptOptions('#kg-owner-option')}
   };
-  [time,more].forEach(popover=>popover.onkeydown=event=>{
+  [time,more,levelControl].forEach(popover=>popover.onkeydown=event=>{
     if(event.key==='Escape'&&popover.open){popover.open=false;popover.querySelector('summary').focus({preventScroll:true})}
   });
   const scope=holder.querySelector('[name="scope"]');
   scope.onchange=()=>{const next=scope.value;scope.value=st.scope||'';analysisRoute(st,{scope:next})};
-  const form=holder.querySelector('form');
+  const levelForm=holder.querySelector('#kg-level-form');
+  const checkboxes=[...levelForm.querySelectorAll('[name="level"]')];
+  holder.querySelector('#kg-level-default').onclick=()=>{
+    checkboxes.forEach(input=>{input.checked=Boolean(defaultWorkspaceLevels&Number(input.value))});
+  };
+  levelForm.onsubmit=event=>{
+    event.preventDefault();
+    const levels=checkboxes.reduce((mask,input)=>input.checked?mask|Number(input.value):mask,0);
+    levelControl.open=false;
+    levelControl.querySelector('summary').focus({preventScroll:true});
+    if(levels!==selectedLevels)analysisRoute(st,{levels});
+  };
+  const form=holder.querySelector('#kg-analysis-form');
   let resetDraft=false;
   holder.querySelector('#kg-reset-draft').onclick=()=>{
     resetDraft=true;
@@ -416,7 +446,7 @@ async function renderTreeSection(st=analysisState()){
   }
   const more=document.querySelector('#kg-analysis-more')?.open;
   const active=document.activeElement;
-  const focusTarget=active?.closest('#kg-time-control')?'#kg-time-control summary':
+  const focusTarget=active?.closest('#kg-time-control')?'#kg-time-control summary':active?.closest('#kg-level-control')?'#kg-level-control summary':
     active?.closest('#kg-analysis-more')?'#kg-analysis-more summary':active?.matches('#analysisFilters [name="scope"]')?'#analysisFilters [name="scope"]':'';
   keepExplorerAnchor(layout,()=>{
     state.inc=st;
@@ -429,7 +459,7 @@ async function renderTreeSection(st=analysisState()){
     actions.forEach(button=>{button.disabled=false});
     explorerFeedback(status);
   });
-  void loadKnowledgeInventory(st.scope);
+  void loadKnowledgeInventory(st.scope,st.levels);
   return true;
 }
 
@@ -453,8 +483,9 @@ async function increments({local=false}={}){
         <header class="kg-panel-heading"><div><h2 id="kg-inventory-title">知识库盘点</h2><p>当前存量 · 按知识库归属</p></div></header>
         <p class="kg-explorer-feedback" data-inventory-status role="status" hidden></p><div data-inventory-content></div>
       </section>`,dashboardTabs('increments'));
-    analysisControls(analysisState());
-    void loadKnowledgeInventory(analysisState().scope);
+    const st=analysisState();
+    analysisControls(st);
+    void loadKnowledgeInventory(st.scope,st.levels);
   }
   return renderTreeSection();
 }
@@ -490,7 +521,7 @@ function searchPeriod(filters,preset){
   return clear;
 }
 
-function docScopeClear(){return {ws:'',wsName:'',folder:'',folderName:'',owner:'',scope:''}}
+function docScopeClear(){return {ws:'',wsName:'',folder:'',folderName:'',owner:'',scope:'',levels:''}}
 
 function openSearchFolder(filters,ws,name,trail){
   const folder=trail.at(-1);
@@ -540,7 +571,7 @@ function searchResultRows(data,filters){
   const host=document.querySelector('#bl-results');
   if(!host)return;
   const items=data.items;
-  const actionFilters=[filters.ws||filters.owner||filters.scope,searchDateLabel(filters)];
+  const actionFilters=[filters.ws||filters.owner||filters.scope||workspaceLevelMask(filters.levels,null)!==null,searchDateLabel(filters)];
   host.innerHTML=items.length?searchResultMarkup(items):`<div class="kg-search-empty"><h3>没有找到匹配结果</h3><p>${filters.cursor?'这一页已没有记录，可以返回第一页。':'可试试更短的关键词，或放宽当前范围。'}</p><div>
     ${actionFilters[1]?'<button type="button" class="secondary" data-search-relax="date">清除时间</button>':''}
     ${actionFilters[0]?'<button type="button" class="secondary" data-search-relax="scope">扩大到全部知识库</button>':''}
@@ -593,6 +624,8 @@ async function blSearch(f=Object.fromEntries(routeParams())){
   const params=new URLSearchParams({query:f.query||'',kind:f.kind||'all',workspace_id:f.ws||'',folder:f.folder||'',
     owner:f.owner||'',year:f.year||'',month:f.month||'',day:f.day||'',date_from:f.dateFrom||'',date_to:f.dateTo||'',scope:f.scope||'',
     uploader_department:f.dept||'',biz_group:f.group||'',employee:f.employee||'',uploader:f.uploader||'',cursor:f.cursor||'',previous:f.previous||'false'});
+  const levels=workspaceLevelMask(f.levels,null);
+  if(levels!==null)params.set('levels',levels);
   const host=document.querySelector('#bl-results');
   if(!host)return false;
   const status=document.querySelector('#kg-search-feedback'),controller=navAbort;
@@ -618,7 +651,9 @@ async function blSearch(f=Object.fromEntries(routeParams())){
 
 function documentFilterChips(f){
   const dateLabel=searchDateLabel(f),presetLabel=({current:'本月',previous:'上月',recent:'近 30 天'})[f.when];
+  const levels=workspaceLevelMask(f.levels,null);
   const chips=[f.query&&filterChip(`关键词 · ${f.query}`,'query'),f.scope&&filterChip('研发七部门所属库','scope'),
+    levels!==null&&filterChip(`库等级 · ${workspaceLevelSummary(levels)}`,'levels'),
     f.ws&&filterChip(f.wsName||'所选知识库','ws,wsName,folder,folderName'),f.folder&&filterChip(`目录 · ${f.folderName||'所选目录'}`,'folder,folderName'),
     f.owner&&filterChip(`库归属 · ${f.owner}`,'owner'),dateLabel&&filterChip(presetLabel?`${presetLabel} · ${dateLabel}`:dateLabel,'year,month,day,dateFrom,dateTo,when'),
     f.dept&&filterChip(`上传人归属 · ${f.dept}`,'dept,group,employee,personLabel'),f.group&&filterChip(f.group,'group,employee,personLabel'),
