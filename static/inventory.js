@@ -155,8 +155,10 @@ function mountKnowledgeInventory(container, data) {
 
 async function loadKnowledgeInventory(scope = '') {
   const section = document.querySelector('#knowledge-inventory');
-  if (!section || inventoryRequests.get(section)?.scope === scope) return;
-  const request = {scope};
+  if (!section) return;
+  const previous = inventoryRequests.get(section);
+  if (previous?.scope === scope && (previous.loaded || previous.controller === navAbort)) return;
+  const request = {scope, controller: navAbort, loaded: false};
   inventoryRequests.set(section, request);
   const status = section.querySelector('[data-inventory-status]');
   const content = section.querySelector('[data-inventory-content]');
@@ -167,7 +169,7 @@ async function loadKnowledgeInventory(scope = '') {
   let error = '';
   const data = await regionFetch('knowledge-inventory', '/api/v1/metrics/knowledge-inventory?' + new URLSearchParams({scope}), null,
     {onError: message => { error = message; }});
-  if (!section.isConnected || inventoryRequests.get(section) !== request) return;
+  if (!section.isConnected || inventoryRequests.get(section) !== request || request.controller !== navAbort) return;
   if (!data) {
     explorerFeedback(status, error || '暂时无法读取知识库盘点。', () => {
       inventoryRequests.delete(section);
@@ -176,6 +178,7 @@ async function loadKnowledgeInventory(scope = '') {
     return;
   }
   mountKnowledgeInventory(content, data);
+  request.loaded = true;
   content.hidden = false;
   explorerFeedback(status);
 }
