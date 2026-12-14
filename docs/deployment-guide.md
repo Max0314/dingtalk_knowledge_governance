@@ -4,13 +4,13 @@
 
 核对日期：2026-10-08。实现基线为 `6d904e742cbb946c534b541b8f1b6354bd17fccd`，即付费 API 调用保护修复。后续发布必须包含这些保护或经过评审的替代实现。不能仅因分支叫 main 或提交日期更新，就认定已包含该修复；合并、变基或替代实现由代码负责人验证。
 
-**2026-11-04 本次批准模式：API、元数据 worker、月度 watcher 和统计 publisher。AI 自动评审、正文提取、模型正文传输、通知和 Stream 保持关闭。两端完成提交、合并、部署和准入检查后才正式传输。** 具体开关与受控恢复见 [主动推送方案](bi-center-push-and-metadata-collection-plan.md)。
+**运行模式按发布单核对。** 仓库 Compose 默认只启动 API。内网已获批的常规后台为元数据 worker 和统计 publisher。两端版本、部署与准入检查通过后才正式传输，见[主动推送方案](bi-center-push-and-metadata-collection-plan.md)。不据此启用全量扫描、AI 自动评审、正文提取与传输、通知或 Stream。历史单次授权不延续至新批次。
 
-2026-11-05 首轮149库已结束，107成功、42失败等待用户再次批准断点续采；当前仅API、元数据worker和publisher运行，`KG_FULL_SCAN_ENABLED=false`、watcher停止。此次升级先显式运行 `python scripts/migrate_size_bytes.py`，对两表INSTANT加可空扩展列、不回填；仅失败续采默认预览、不得使用旧的重建周期命令。步骤、回滚展示限制及验收见 [失败库修复记录](reviews/2026-11-05-failed-scan-repair.md)。
+内网入口为 `http://10.70.32.32:39021`，使用 IP 和 HTTP。HTTPS 与反代章节仅适用于相应环境。[首次内网部署记录](reviews/2026-11-02-internal-deployment.md)供追溯，实际版本、Compose 项目和运行角色以目标机器为准。
 
-同日后续页面/QPS/增量补偿发布：先运行 `python scripts/migrate_metadata_compensation.py` 创建三个小表，不修改已有大表；所有角色统一bind共享限速目录，不能使用独立tmpfs。内网宿主目录为`/run/kg/dingtalk-rate`、容器路径为`/run/kg-dingtalk-rate`，预建应用哈希对应qps和metadata-bridge文件并使kg-app与容器运行用户均可读写（目录0770、文件0660），不保存凭据。搜索日预算2000、月预算10000、共享5QPS，计数不清零。固定范围补偿准备命令只建立台账，worker每片有界推进；旧镜像不理解新入队资格，回滚时先暂停bridge，保留三表及原事件，不删除台账。操作与实际结果见 [发布记录](reviews/2026-11-05-ui-qps-compensation.md)。
+**已有环境升级**按目标版本和现有表结构选择[迁移脚本](../scripts/README.md)。缺失大文件扩展列时先运行 `python scripts/migrate_size_bytes.py`，两表仅 INSTANT 加可空列，不回填。缺失增量补偿表时运行 `python scripts/migrate_metadata_compensation.py` 创建三个小表，保留原事件和台账。回滚到不识别新入队资格的旧镜像前先暂停 bridge。见[大文件与回滚说明](reviews/2026-11-05-failed-scan-repair.md)和[增量补偿记录](reviews/2026-11-05-ui-qps-compensation.md)。
 
-2026-11-02 公司内网部署沿用此暂停模式，使用已验收的固化镜像。用户指定以 IP 和 HTTP 联调，入口为 `http://10.70.32.32:39021`，本次暂不配置域名、证书或 Nginx 反代；后文 HTTPS 与反代章节适用于配置相应入口的环境。内网实际版本、Compose 文件、运维命令及联调状态见 [内网部署记录](reviews/2026-11-02-internal-deployment.md)。
+所有角色共用宿主机限速目录，不能使用独立 tmpfs。内网将 `/run/kg/dingtalk-rate` 挂到 `/run/kg-dingtalk-rate`，预建应用哈希对应的 qps 和 metadata-bridge 文件，保证 kg-app 与容器用户均可读写（目录 0770、文件 0660），不保存凭据。默认共享 5 QPS，额度见[第六节](#六-调用预算与月度校准保护)，升级不清零计数。
 
 ## 一 责任分工与操作边界
 
@@ -47,20 +47,24 @@
 | `api` | 页面、查询、登录、管理 API | 唯一默认启动服务，容器端口 39021 |
 | `worker` | 审计拉取、事件定位、评审、通知 | `background` profile，未经批准不启动 |
 | `watcher` | 持久化月度知识库校准 | `background` profile，未经批准不启动 |
+| `publisher` | 增量统计与 BI 发布 | 仓库使用 `statistics` profile，需双端准入 |
+| `review-pilot` | 研发文档试评 | 独立 profile，默认预览，仅按专项授权执行 |
 | 外部 MySQL | 元数据、评分、队列、游标、预算、扫描进度 | 唯一生产业务数据持久化位置 |
 | `bi_center` 内部 API | 员工、部门、业务组及月度组织归属 | 不直连其数据库、不复制组织规则 |
 | 钉钉、可选模型服务 | 元数据、审计、临时正文和评分 | 权限、出站和费用分别核验 |
 
 - 应用服务器禁止启动 MySQL、Redis 容器；本服务不使用 Redis。生产不得使用默认 SQLite 或演示数据。
 - 主机端口默认 `127.0.0.1:39021`，由同机反代或 SSH 隧道访问；不直接向公网开放。可用端口段为已分配的 39020–39029，改动需登记并同步反代。
-- 三个服务各自使用 128 MiB 的 `/tmp` tmpfs，不挂持久化文档目录。正文、附件和导出文件只在任务内存或临时空间中使用，任务结束清理，不进入日志、数据库或备份。
-- tmpfs 占内存；平台需控制交换区和崩溃转储等敏感数据风险。当前 Compose 未设置总内存/CPU 硬限额，不能把临时空间限额当成容器内存限额。
+- 各服务分别使用 128 MiB 的 `/tmp` tmpfs，不挂持久化文档目录。正文、附件和导出文件只在任务内存或临时空间中使用，任务结束清理，不进入日志、数据库或备份。
+- 仓库 Compose 为各角色设置 CPU、内存和 PID 限额。tmpfs 占用内存，需另行控制交换区和崩溃转储风险。实际资源上限以目标环境生效配置为准。
 - 仅 api 有 HTTP healthcheck；后台容器 Up 不等于任务成功。当前按单套服务部署，不能未经评审扩副本或并行运行旧、新后台。
-- `docs/phase-1-plan.md` 是历史规划，其中旧端口、Redis 和数据库容器不作为部署依据，以批准版本及本指引为准。
+- [一期规划](archive/phase-1-plan.md)中的旧端口、Redis 和数据库容器仅供历史追溯。
 
 ## 四 环境与受控台账
 
 下列命令适用于 Linux 应用服务器的 Bash，不直接用于开发者本机 PowerShell。交互输入来自发布单；真实凭据不放命令参数或历史。
+
+下文命令以仓库 Compose 为例。内网按容器标签和发布单确认实际项目、文件与角色，所有命令使用同一组 `-p`、`-f` 参数。涉及停写、回滚或止损时，除示例中的 worker、watcher 外，须核对并停止范围内的 publisher 和独立试评进程，确认没有残留写入。仅更新 API 时，按发布单保留其他已获批角色。
 
 ```bash
 docker version
@@ -73,7 +77,7 @@ timedatectl status
 ss -ltn '( sport = :39021 )'
 ```
 
-使用支持 profiles 的 Docker Compose v2。宿主机 Python 3 用于标准库暂停脚本；业务运行在镜像的 Python 3.11。主机时间需同步，业务日/月预算按 Asia/Shanghai 划分。Docker 安装、用户授权、防火墙及更新遵循平台规范，不临时运行未审核的安装脚本。
+使用支持 profiles 的 Docker Compose v2。业务运行在镜像的 Python 3.11。主机时间需同步，业务日/月预算按 Asia/Shanghai 划分。Docker 安装、用户授权、防火墙及更新遵循平台规范，不临时运行未审核的安装脚本。
 
 首次上线前记录 CPU、内存、磁盘、文件描述符及日志轮转方案；后台启用前实测正文提取和数据库负载峰值，不根据 API-only 的消耗推断后台容量。
 
@@ -123,7 +127,7 @@ ss -ltn '( sport = :39021 )'
 
 ### 默认暂停状态
 
-批准基线的暂停脚本会关闭以下七项，并设置第六节预算和重试参数：
+仅在发布单要求暂停后台时，通过受控配置关闭下列开关，核对第六节预算并检查实际容器。旧脚本 `scripts/pause_background_work.py --apply` 会覆盖预算（含月限 10 万次）且未覆盖 BI 推送和试评，禁止直接套用于现行配置。
 
 ```dotenv
 KG_FULL_SCAN_ENABLED=false
@@ -133,6 +137,10 @@ KG_BRIDGE_ENABLED=false
 KG_BRIDGE_WALKS_ENABLED=false
 KG_NOTIFY_ENABLED=false
 KG_STREAM_ENABLED=false
+KG_BI_PUSH_ENABLED=false
+KG_RD_PILOT_EXECUTE=false
+KG_CONTENT_EXTRACT_ENABLED=false
+KG_MODEL_ALLOW_CONTENT_TRANSFER=false
 ```
 
 `KG_MODEL_ALLOW_CONTENT_TRANSFER=false` 默认禁止正文外发，需要业务及安全批准后才可开启。模型 Key 可以经管理员页面存入数据库，环境变量可回退，所以数据库备份也可能包含密钥。无正文时跳过评审，不生成替代评分、不推送。
@@ -164,13 +172,15 @@ KG_STREAM_ENABLED=false
 | `KG_SCAN_MAX_ATTEMPTS` / `KG_SCAN_RETRY_SECONDS` | 3 / 900 | 每库最多 3 次尝试，失败约 15/30 分钟退避 |
 | `KG_BRIDGE_LOCATOR_MAX_ATTEMPTS` / `KG_BRIDGE_LOCATOR_RETRY_SECONDS` | 3 / 600 | 事件定位最多 3 次，失败约 10/20 分钟退避 |
 
-额度诊断按本服务发出的请求尝试计数，钉钉组织实际计量以开发者平台「资源管理」为准。发布时需明确覆盖已有部署中的旧日限和单项值。到 40 万次后返回 `dingtalk_org_review_required`，由运维在组织资源页面核对可用量及其他应用的月末预留，再写入当月放行配置并重建运行中的三个角色。次月自动恢复复核要求。达到总上限返回 `dingtalk_budget_exhausted`。MySQL 先原子预留，重启保留计数，计数不可用时停止外呼。
+额度诊断按本服务发出的请求尝试计数，钉钉组织实际计量以开发者平台「资源管理」为准。发布时需明确覆盖已有部署中的旧日限和单项值。到 40 万次后返回 `dingtalk_org_review_required`，由运维在组织资源页面核对可用量及其他应用的月末预留，再写入当月放行配置并重建使用该配置的获批角色。次月自动恢复复核要求。达到总上限返回 `dingtalk_budget_exhausted`。MySQL 先原子预留，重启保留计数，计数不可用时停止外呼。
 
 采集端对钉钉明确的月度组织超额、限流和权限/服务异常记有期限的共享暂停状态，沿用已有的宿主限速目录。日志只写范围、原因码和恢复时间。钉钉组织资源页面仍由运维核对。回滚同时恢复旧 Compose 配额配置和旧镜像，保留计数及采集断点。
 
 `scan_cycles` 和 `scan_tasks` 保存月度周期及逐库进度。生产元数据模式已按页持久化断点，失败/中断继续成功页之后的目录，不重扫成功库；成功切片和可恢复中断不增加失败尝试。真实失败最多3次。调用量由目录、分页和其他请求决定，不是一个知识库一次调用；单轮实际量查看 `scan:YYYY-MM`。
 
-仅批准一次补采时，先用固定recovery-id准备并冻结当月范围，再以`python -m app.watcher --cycle-month YYYY-MM`运行。指定月份必须为当前北京时间月份且已有running周期；不存在、终态或跨月即退出，不自动创建新周期。本轮Compose watcher命令固定月份，restart使用`on-failure:3`，正常终态不自动重启。AI评审与通知开关独立保持暂停。
+仅批准一次补采时，用固定 recovery-id 准备并冻结当月范围。若只获准[续采失败任务](../scripts/README.md)，用 `--resume-failed` 预览并核对原批次，禁止用准备命令重建周期。2026 年 11 月首轮的 42 个失败库已于 11 月 6 日[续采完成](reviews/2026-11-05-failed-scan-repair.md#2026-11-06-续采结果)，该批次无需重开。
+
+单次运行需在部署用 Compose 中指定 `python -m app.watcher --cycle-month YYYY-MM` 和 `restart: on-failure:3`，不要直接沿用仓库的常驻 watcher 默认值。指定月份必须为当前北京时间月份且已有 running 周期，周期不存在、已结束或跨月即退出，不自动创建新周期。AI 评审与通知保持暂停。
 
 手动校准可提前建立当月周期，重复操作只推进未完成任务，不开第二轮。旧版 10,24 只取最早日期。`completed_with_errors` 和 `budget_exhausted` 不是全部成功，也不会自动重开同月周期。暂停保留任务；禁止删表、清计数、改月份或反复重启强制重扫。
 
@@ -216,17 +226,16 @@ chmod 600 .env
 
 祖先检查失败即停止，由代码负责人确认修复是否以其他形式纳入；部署人员不能删检查继续。无 Git 的源码包采用发布单指定校验和和安全验证记录。
 
-通过受控编辑器或秘密注入填写第五节，尤其认证、MySQL、项目名。change_me、默认认证 Secret、空管理员及 localhost 入口不得留在生产。
+用受控编辑器或秘密注入配置认证、MySQL 和项目名，按第五节设置暂停状态，核对第六节预算。生产不得保留 change_me、默认认证 Secret、空管理员或 localhost 入口。
 
 ```bash
 read -r -p '登记的 Compose 项目名: ' KG_PROJECT_NAME
-python3 scripts/pause_background_work.py --apply
 docker compose -p "$KG_PROJECT_NAME" config --quiet
 KG_RELEASE_SHA="$KG_RELEASE_SHA" docker compose -p "$KG_PROJECT_NAME" --profile background build api worker watcher
 docker compose -p "$KG_PROJECT_NAME" up -d --no-deps api
 ```
 
-构建后台镜像不启动容器，避免未来误用旧镜像。暂停脚本产生的 `.env.quota-backup-*` 含原秘密，权限为 600，部署后转入受控秘密备份位置，不作普通附件。脚本会恢复基线预算；若发布单另批预算，在脚本之后应用差异并核对。构建失败不能临时换未批准的依赖或源码版本。
+构建后台镜像不启动容器。历史暂停脚本生成的 `.env.quota-backup-*` 含原秘密，权限须为 600，存入受控秘密备份位置。构建失败不能临时换未批准的依赖或源码版本。
 
 镜像的 `org.opencontainers.image.revision` 标签必须与批准的完整 SHA 相等；使用已导出的 `KG_RELEASE_SHA` 构建，不接受生产标签为 `development`。发布单同时记录 Git SHA、镜像 ID 与标签，回滚按保留的旧镜像 ID/标签，不凭目录里的最新源码判断容器版本。
 
@@ -246,7 +255,7 @@ docker compose -p "$KG_PROJECT_NAME" exec -T api python -c \
 
 先核对格式、范围和唯一快照 ID，同 ID 不覆盖，不换 ID 反复导入。失败时也要执行上面针对确切临时路径的清理，并保留脱敏错误码；不要把“换 ID 再试”当作排障。文件含敏感元数据，源文件及传输按受控规范处理，这里不删除源资料。
 
-## 八 生产升级流程
+本节适用于需要停写的维护窗口。仅更新 API 且不涉及数据迁移或后台变更时，按获批范围操作，不执行整套停写流程。不操作共享主机上的其他应用。
 
 本流程有维护窗口，不宣称零停机；不操作共享主机上的其他应用。
 
@@ -290,10 +299,9 @@ docker compose -p "$KG_PROJECT_NAME" exec -T api python -c \
    git switch --detach "$KG_RELEASE_SHA"
    test "$(git rev-parse HEAD)" = "$KG_RELEASE_SHA"
    git merge-base --is-ancestor 6d904e742cbb946c534b541b8f1b6354bd17fccd HEAD
-   python3 scripts/pause_background_work.py --apply
    ```
 
-6. 按发布单补配置并迁移。当前基线常规补列随 API 启动执行，不一口气运行全部历史 migrate 脚本。
+6. 按第五节设置暂停状态，核对第六节预算并按发布单迁移。当前基线常规补列随 API 启动执行，不一口气运行全部历史 migrate 脚本。
 
    ```bash
    docker compose -p "$KG_PROJECT_NAME" config --quiet
@@ -307,17 +315,18 @@ profiles 不是停机开关，不会停止以前已运行的后台；显式 up w
 
 ## 九 后台功能逐项审批启用
 
-当前不执行本节启用。启用前审批剩余额度、精确知识库范围、积压任务、审计游标和上线时间、正文授权、模型及通知费用、异常阈值和止损负责人。
+仅启用发布单批准的能力。启用前审批剩余额度、精确知识库范围、积压任务、审计游标和上线时间、正文授权、模型及通知费用、异常阈值和止损负责人。
 
 | 批准能力 | 容器及开关 | 其他要求 |
 | --- | --- | --- |
 | 仅审计采集 | worker；AUDIT_PULL_ENABLED=true | bridge/review/notify/full_scan/stream 关闭 |
 | 事件定位 | worker；另开 BRIDGE_ENABLED=true | review/notify/full_scan/stream 关闭，整树回退始终关闭 |
+| BI 主动推送 | publisher，BI_PUSH_ENABLED=true | 两端验收后启用，研发部门指标单独核对 BI_PUSH_RD_METRICS_ENABLED |
 | 月度校准 | watcher；FULL_SCAN_ENABLED=true | 单独批准 WATCH_WORKSPACES 范围及窗口 |
 | 正文评审 | worker；REVIEW_ENABLED=true | notify 先关闭，正文外发单独审批 |
 | 评审通知 | worker；最后开 NOTIFY_ENABLED=true | 接收人和部门范围单独批准 |
 
-表内配置均带 `KG_` 前缀。先隔离验证，再按“审计 → 定位 → 评审 → 通知”逐项观察；校准独立安排。1000 次审计/日只是上限，不保证追平全部事件，需观察游标延迟，不能无限追赶。
+表内配置均带 `KG_` 前缀。先隔离验证，审计和定位逐项观察，校准独立安排。元数据模式保持 `KG_METADATA_ONLY=true`，关闭正文提取与传输、评审、通知和 Stream。审计按第六节的共享额度及实际配置执行，观察游标延迟，不无限追赶。
 
 首次试点使用批准的精确知识库 ID，不用 `*` 或模糊名称扩大。`KG_WATCH_WORKSPACES` 不是全系统评审/通知白名单；通知另有 `KG_NOTIFY_WORKSPACES` 和 `KG_NOTIFY_DEPARTMENTS`，空白通常是不限制，边界由代码负责人确认。
 
@@ -335,20 +344,24 @@ docker compose -p "$KG_PROJECT_NAME" --profile background up -d --no-deps --forc
 
 ### 不访问钉钉的基础验收
 
+按发布单区分模式。仅 API 模式应确认后台未运行。已启用采集与统计时，核对 worker 的最近批次与游标、publisher 的最近确认和积压变化、评审与通知队列是否保持暂停。没有新数据时不强求游标或序号变化，不靠新开补采验收。
+
 ```bash
 git rev-parse HEAD
 docker compose -p "$KG_PROJECT_NAME" --profile background ps -a
 curl --fail --silent --show-error --max-time 10 http://127.0.0.1:39021/api/health
+curl --fail --silent --show-error --max-time 10 http://127.0.0.1:39021/api/ready
 docker compose -p "$KG_PROJECT_NAME" logs --since 10m --tail 100 api
 ```
 
-预期只有 api 运行且 healthy，后台不存在或停止，无持续重启。health 返回 status=ok、document_body_persistence=disabled，但它不查数据库，也不证明外部或后台正常。日志先本地查看并脱敏，不能直接转发。
+API 应为 healthy，无持续重启。`health` 检查进程，`ready` 检查数据库，二者都不能证明后台作业成功。日志在本地查看并脱敏。
 
-以下只打印数据库聚合和开关，不调用 init_db 或外部 HTTP，不输出人员、正文和密钥：
+以下核对开关、数据库连接和队列。仅在迁移或恢复需要核对总量时，将示例中的 `python -` 改为 `python - --totals`。该参数仅供本段脚本使用，会统计大表，勿用于轮询。示例不调用 init_db 或外部 HTTP。
 
 ```bash
 docker compose -p "$KG_PROJECT_NAME" exec -T api python - <<'PY'
 import json
+import sys
 from sqlalchemy import func, select, text
 from app.config import get_settings
 from app.db import Document, HistoricalFileNode, ReviewInstance, ReviewJob, Notification, SyncRun, SessionLocal
@@ -357,13 +370,16 @@ s = get_settings()
 try:
     with SessionLocal() as db:
         db.execute(text('SELECT 1'))
-        counts = {name: db.scalar(select(func.count()).select_from(model)) for name, model in [
-            ('documents_including_folders', Document), ('historical_file_nodes', HistoricalFileNode),
-            ('review_instances', ReviewInstance), ('sync_runs', SyncRun)]}
+        counts = None
+        if '--totals' in sys.argv[1:]:
+            counts = {name: db.scalar(select(func.count()).select_from(model)) for name, model in [
+                ('documents_including_folders', Document), ('historical_file_nodes', HistoricalFileNode),
+                ('review_instances', ReviewInstance), ('sync_runs', SyncRun)]}
         groups = {name: dict(db.execute(select(model.status, func.count()).group_by(model.status)).all())
                   for name, model in [('review_jobs', ReviewJob), ('notifications', Notification)]}
         switches = {name: getattr(s, name) for name in ['full_scan_enabled', 'review_enabled',
-            'audit_pull_enabled', 'bridge_enabled', 'bridge_walks_enabled', 'notify_enabled', 'stream_enabled']}
+            'audit_pull_enabled', 'bridge_enabled', 'bridge_walks_enabled', 'notify_enabled', 'stream_enabled',
+            'bi_push_enabled', 'rd_pilot_execute', 'content_extract_enabled', 'model_allow_content_transfer']}
         out = {'db_ok': True, 'is_mysql': db.bind.dialect.name == 'mysql',
                'demo_mode': s.demo_mode, 'auth_enabled': s.auth_enabled,
                'admin_configured': bool(s.admin_union_ids.strip()), 'switches': switches,
@@ -375,7 +391,7 @@ except Exception as exc:
 PY
 ```
 
-暂停模式必须 MySQL=true、demo=false、认证=true、管理员已配、七项开关 false。对照发布前计数，文档包含目录，历史快照和当前态可能重叠，不能简单相加。没有主动数据变更的发布，历史评分不应减少。旧队列可保留，但不能继续消费；比较两个时点确认暂停期间无新扫描和评审。
+暂停模式必须 MySQL=true、demo=false、认证=true、管理员已配、第五节暂停开关均为 false。需核对总量时对照发布前同口径计数。文档包含目录，历史快照和当前态可能重叠，不能简单相加。没有主动数据变更的发布，历史评分不应减少。旧队列可保留，但不能继续消费；比较两个时点确认暂停期间无新扫描和评审。
 
 ### 入口与业务验收
 
@@ -408,13 +424,13 @@ docker compose -p "$KG_PROJECT_NAME" stop api
 git switch --detach "$KG_ROLLBACK_SHA"
 test "$(git rev-parse HEAD)" = "$KG_ROLLBACK_SHA"
 git merge-base --is-ancestor 6d904e742cbb946c534b541b8f1b6354bd17fccd HEAD
-python3 scripts/pause_background_work.py --apply
+# 按第五节设置并核对暂停开关，保留获批预算后再继续。
 docker compose -p "$KG_PROJECT_NAME" config --quiet
 docker compose -p "$KG_PROJECT_NAME" --profile background build api worker watcher
 docker compose -p "$KG_PROJECT_NAME" up -d --no-deps --force-recreate api
 ```
 
-预构建镜像方式由代码负责人交付受控 Compose 覆盖文件，为三个服务指定上版 image；同项目名使用 `-f docker-compose.yml -f <批准覆盖文件>`，再 `up -d --no-build --no-deps --force-recreate api`。后续所有运维命令须带同组覆盖文件，防止无意切回另一镜像。
+预构建镜像方式由代码负责人交付受控 Compose 覆盖文件，为涉及的各服务指定上版 image；同项目名使用 `-f docker-compose.yml -f <批准覆盖文件>`，再 `up -d --no-build --no-deps --force-recreate api`。后续所有运维命令须带同组覆盖文件，防止无意切回另一镜像。
 
 ## 十二 异常调用的紧急止损
 
@@ -422,7 +438,7 @@ docker compose -p "$KG_PROJECT_NAME" up -d --no-deps --force-recreate api
 
 ```bash
 docker compose -p "$KG_PROJECT_NAME" --profile background stop worker watcher
-python3 scripts/pause_background_work.py --apply
+# 按第五节设置并核对暂停开关，确认所有相关后台已停后再继续。
 docker compose -p "$KG_PROJECT_NAME" config --quiet
 docker compose -p "$KG_PROJECT_NAME" up -d --no-deps --force-recreate api
 docker compose -p "$KG_PROJECT_NAME" --profile background ps -a
@@ -505,7 +521,7 @@ DBA 管理凭据及所需权限，不用 -p密码。非空文件和校验和不�
    mysql --defaults-extra-file="$KG_MYSQL_CNF" knowledge_governance_restore < "$KG_DB_BACKUP_SQL"
    ```
 
-3. 新环境指向恢复库，独立项目名、登记测试端口及非生产入口，七项开关 false。隔离环境阻断真实钉钉/模型/通知出站，不带生产凭据主动测试。
+3. 新环境指向恢复库，独立项目名、登记测试端口及非生产入口，第五节暂停开关均为 false。隔离环境阻断真实钉钉/模型/通知出站，不带生产凭据主动测试。
 4. 配套代码只启动 API，核对结构、计数、历史评分、组织月份、规则和模型版本，不能只查 SELECT 1。
 5. 恢复的计数可能早于实际已用额度，游标、任务和通知也可能倒退，造成重复扫描/评审/推送。代码负责人对账并批准保守预算和积压方案前，不启动后台、不清零计数。
 6. 安全处置恢复的密钥和会话；旧会话可能重新有效，轮换认证 Secret 不等于撤销数据库会话。需要失效哪些会话由代码负责人提供审核方案，部署人员不临时写 SQL。
@@ -569,7 +585,7 @@ proxy_pass 末尾 / 用于去掉入口子路径，后端收到 /api/...；不能
 | 数据库实例/库名及来源限制 | 受控台账引用 |
 | 入口、端口、反代、证书续期责任 | 待填写 |
 | 配置差异、秘密引用、权限变更 | 名称与引用，不填值 |
-| 本次模式与七项开关 | 默认 API-only，全部 false |
+| 本次模式与第五节开关 | 默认 API-only，全部 false |
 | 扫描范围、调用预算和审批人 | 无批准不扩大 |
 | 迁移步骤及回滚兼容结论 | 待填写 |
 | 配置/数据库备份、校验和、恢复演练 | 待填写 |
