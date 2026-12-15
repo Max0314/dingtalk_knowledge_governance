@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from . import metrics
 from .config import Settings, get_settings
 from .db import Document, EmployeeMap, ReviewInstance, UploaderMonthStat, Workspace
+from .rd_review_rubric import SAMPLE_TRIGGER, SAMPLE_VERSION
 from .service import review_excluded_levels, workspace_level, workspace_name_is_ignored
 
 
@@ -245,7 +246,9 @@ def _latest_review_subquery(eligible_workspace_ids: set[str]):
             ReviewInstance.node_id.label("node_id"),
             ReviewInstance.ai_score.label("ai_score"),
             ReviewInstance.verdict.label("verdict"),
-            ReviewInstance.created_at.label("reviewed_at"),
+            case(((ReviewInstance.trigger == SAMPLE_TRIGGER) & (ReviewInstance.rule_version == SAMPLE_VERSION),
+                  func.substr(ReviewInstance.rule_config_ref, 1, 7)),
+                 else_=func.substr(ReviewInstance.created_at, 1, 7)).label("quality_month"),
             Document.workspace_id.label("workspace_id"),
             Document.uploader_key.label("uploader_key"),
             func.row_number().over(
@@ -268,7 +271,7 @@ def _latest_review_subquery(eligible_workspace_ids: set[str]):
         ranked.c.node_id,
         ranked.c.ai_score,
         ranked.c.verdict,
-        ranked.c.reviewed_at,
+        ranked.c.quality_month,
         ranked.c.workspace_id,
         ranked.c.uploader_key,
     ).where(ranked.c.rank == 1).subquery()
@@ -307,7 +310,7 @@ def _empty_quality_payload() -> dict[str, Any]:
 
 
 def _review_qualities_by_month(db: Session, latest) -> dict[str, dict[str, Any]]:
-    month_key = func.substr(latest.c.reviewed_at, 1, 7).label("month")
+    month_key = latest.c.quality_month.label("month")
     rows = db.execute(
         select(month_key, *_quality_columns(latest))
         .group_by(month_key)
@@ -324,7 +327,7 @@ def _employee_quality_facts(
 ) -> list[dict[str, Any]]:
     if not months:
         return []
-    month_key = func.substr(latest.c.reviewed_at, 1, 7).label("month")
+    month_key = latest.c.quality_month.label("month")
     statement = (
         select(month_key, EmployeeMap.employee_key.label("employee_key"), *_quality_columns(latest))
         .join(EmployeeMap, EmployeeMap.user_id == latest.c.uploader_key)

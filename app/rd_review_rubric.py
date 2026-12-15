@@ -4,6 +4,8 @@ from decimal import Decimal
 import re
 
 VERSION = "RD-1.0"
+SAMPLE_VERSION = "RD-S1.0"
+SAMPLE_TRIGGER = "rd_month_sample"
 WEIGHTS = (20, 15, 20, 15, 10, 10, 5, 5)
 CLARITY = ("结构按用途组织，关键信息易定位", "术语、对象、单位和表述一致可理解")
 STATES = {"met": 2, "partial": 1, "missing": 0}

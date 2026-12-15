@@ -1,4 +1,4 @@
-"""NeoFlow-only Haiku transport. Never persist or log outbound payloads."""
+"""NeoFlow review transport. Never persist or log outbound payloads."""
 from dataclasses import dataclass
 import hashlib
 import json
@@ -17,6 +17,7 @@ from .scoring import score_document
 
 NEOFLOW_HOSTS = frozenset({"neoflow.neo-net.com", "neoflow-cn.neo-net.com"})
 HAIKU_55 = "anthropic/claude-haiku-5.5"
+FLASH_LATEST = "~deepseek/deepseek-flash-latest"
 PROVIDER_COUNT = "provider_count"
 UTF8_ESTIMATE = "utf8_estimate_v1"
 MAX_INPUT_TOKENS = 6000
@@ -36,7 +37,7 @@ class PilotModelError(Exception):
 
 
 @dataclass(frozen=True, repr=False)
-class HaikuConfig:
+class _NeoFlowConfig:
     base_url: str
     model_id: str
     key: str
@@ -46,10 +47,22 @@ class HaikuConfig:
         if (url.scheme != "https" or url.hostname not in NEOFLOW_HOSTS or url.netloc != url.hostname
                 or url.path.rstrip("/") != "/api/v1" or url.query or url.fragment):
             raise PilotModelError("neoflow_endpoint_invalid")
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", self.model_id) or "haiku" not in self.model_id.lower():
-            raise PilotModelError("haiku_model_required")
         if not self.key:
             raise PilotModelError("neoflow_key_missing")
+
+
+class HaikuConfig(_NeoFlowConfig):
+    def __post_init__(self):
+        super().__post_init__()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", self.model_id) or "haiku" not in self.model_id.lower():
+            raise PilotModelError("haiku_model_required")
+
+
+class FlashConfig(_NeoFlowConfig):
+    def __post_init__(self):
+        super().__post_init__()
+        if self.model_id != FLASH_LATEST:
+            raise PilotModelError("flash_model_required")
 
 
 @dataclass(frozen=True)
@@ -90,9 +103,9 @@ def completion_usage(data) -> Usage:
                  _count(completion_details.get("reasoning_tokens")) if isinstance(completion_details, dict) else None)
 
 
-class NeoFlowHaiku:
-    def __init__(self, config: HaikuConfig, client: httpx.AsyncClient, *, input_meter=PROVIDER_COUNT):
-        if input_meter != PROVIDER_COUNT and not (input_meter == UTF8_ESTIMATE and config.model_id == HAIKU_55):
+class NeoFlowChat:
+    def __init__(self, config: _NeoFlowConfig, client: httpx.AsyncClient, *, input_meter=PROVIDER_COUNT):
+        if input_meter != PROVIDER_COUNT and not (input_meter == UTF8_ESTIMATE and config.model_id in {HAIKU_55, FLASH_LATEST}):
             raise PilotModelError("input_meter_unverified")
         self.config = config
         self.client = client
@@ -108,7 +121,8 @@ class NeoFlowHaiku:
         except httpx.HTTPError as exc:
             raise PilotModelError("model_transport_failed", billed_unknown=generation) from None
         if response.status_code in {401, 403}:
-            raise PilotModelError("haiku_not_authorized", billed_unknown=generation)
+            raise PilotModelError("flash_not_authorized" if self.config.model_id == FLASH_LATEST else "haiku_not_authorized",
+                                  billed_unknown=generation)
         if response.status_code == 429:
             seconds = response.headers.get("Retry-After", "")
             raise PilotModelError("model_rate_limited", billed_unknown=generation,
@@ -133,7 +147,8 @@ class NeoFlowHaiku:
             raise PilotModelError("model_catalog_invalid")
         row = next((m for m in models if isinstance(m, dict) and m.get("id") == self.config.model_id), None)
         if row is None:
-            raise PilotModelError("haiku_not_in_application_catalog")
+            raise PilotModelError("flash_not_in_application_catalog" if self.config.model_id == FLASH_LATEST
+                                  else "haiku_not_in_application_catalog")
         # Only provider identity metadata participates in the fingerprint.
         return {field: row.get(field) for field in ("id", "version", "created", "owned_by")}
 
@@ -161,9 +176,11 @@ class NeoFlowHaiku:
             "model": self.config.model_id, "messages": messages, "max_tokens": max_tokens,
             "temperature": 0, "stream": False,
         }
-        if structured and self.config.model_id == HAIKU_55:
+        if structured and self.config.model_id in {HAIKU_55, FLASH_LATEST}:
             payload.update(reasoning={"enabled": False}, response_format={"type": "json_object"})
         data = await self._request("POST", "/chat/completions", generation=True, payload=payload)
+        if self.config.model_id == FLASH_LATEST and data.get("model") != FLASH_LATEST:
+            raise PilotModelError("unexpected_model", billed_unknown=True)
         usage = completion_usage(data)
         choices = data.get("choices")
         first = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
@@ -176,6 +193,8 @@ class NeoFlowHaiku:
                             round(1000 * (monotonic() - start)))
         return result
 
+
+class NeoFlowHaiku(NeoFlowChat):
     async def check_capability(self):
         catalogue = await self.catalogue_row()
         messages = [dict(role="system", content="这是合成测试。"),

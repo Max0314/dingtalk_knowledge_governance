@@ -56,7 +56,7 @@ const scoreClass=s=>s>=80?'good':s>=60?'warn':'bad';
 /* 人工复核挡位已取消：结论只剩两档，且试点期不存在退回流程，低分文案统一为「待改进」。 */
 const verdictText=v=>({pass:'通过',return:'待改进',registered:'仅登记'})[v]||v;
 const tierText=t=>({A:'强约束·治理资产',B:'中约束·工程资产',C:'弱约束·过程记录',D:'仅登记'})[t]||'';
-const TRIGGER_ZH={audit:'审计事件确认（上传/覆盖）',modify_merged:'正文修改合并评审',manual_rerun:'人工重新评审',manual:'人工评审',sync:'历史同步',sync_change:'历史同步变更',watch:'历史巡检',watch_change:'历史巡检变更',content_key:'历史正文键补评（已停用）',demo_seed:'演示数据'};
+const TRIGGER_ZH={rd_month_sample:'研发月度抽评（按上传月）',audit:'审计事件确认（上传/覆盖）',modify_merged:'正文修改合并评审',manual_rerun:'人工重新评审',manual:'人工评审',sync:'历史同步',sync_change:'历史同步变更',watch:'历史巡检',watch_change:'历史巡检变更',content_key:'历史正文键补评（已停用）',demo_seed:'演示数据'};
 const triggerText=v=>TRIGGER_ZH[v]||v||'—';
 const NOTE_ZH={no_numeric_id:'历史记录缺少正文下载键',unsupported:'格式不支持提取',too_large:'文件过大',disabled:'正文提取未启用',empty_download:'下载为空',extract_empty:'提取结果为空'};
 const noteText=v=>!v?'':(NOTE_ZH[v]||(String(v).startsWith('fetch_failed')?'正文下载失败':v));

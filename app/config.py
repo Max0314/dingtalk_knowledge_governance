@@ -193,6 +193,7 @@ class Settings(BaseSettings):
     review_excluded_workspace_levels: str = "I"
     # A bounded, isolated run uses its own flag. General review remains paused.
     rd_pilot_execute: bool = False
+    rd_sample_execute: bool = False
     rd_pilot_monthly_token_cap: int = Field(default=600000, ge=7000, le=2_000_000)
     # Union ids allowed to operate model configs and diagnostics when auth is
     # on. Empty denies everyone (fail closed); local dev with auth off is open.

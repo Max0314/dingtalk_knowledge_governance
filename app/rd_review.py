@@ -496,7 +496,13 @@ async def run_one(batch_id, sample_id, lease, model, settings, *, current_conten
 
 
 def worker_settings(settings):
-    if not settings.rd_pilot_execute or not settings.metadata_only or settings.notify_enabled or settings.review_enabled:
+    if not settings.rd_pilot_execute:
+        raise PilotError("isolated_pilot_settings_required", 423)
+    return isolated_reader(settings)
+
+
+def isolated_reader(settings):
+    if not settings.metadata_only or settings.notify_enabled or settings.review_enabled:
         raise PilotError("isolated_pilot_settings_required", 423)
     if not settings.dingtalk_sync_operator_id:
         raise PilotError("pilot_read_service_identity_missing")

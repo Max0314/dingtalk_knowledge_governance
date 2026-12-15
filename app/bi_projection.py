@@ -16,6 +16,7 @@ from .bi_snapshot import CST, SnapshotUnavailable, local_day
 from .config import get_settings
 from .db import Document, HistoricalFileNode, ReviewInstance, Workspace, utcnow
 from .metrics import primary_snapshot_id
+from .rd_review_rubric import SAMPLE_TRIGGER, SAMPLE_VERSION
 
 _installed = False
 WATCHED = {"workspace_id", "source_creator_key", "source_creator_kind", "uploader_key", "source_created_at",
@@ -126,6 +127,7 @@ def _projection_rows(db, ids, baseline):
     if baseline_kind not in {"user_id", "union_id"}:
         baseline_kind = "unknown"
     ranked = select(ReviewInstance.node_id, ReviewInstance.ai_score, ReviewInstance.verdict, ReviewInstance.created_at,
+                    ReviewInstance.trigger, ReviewInstance.rule_version, ReviewInstance.rule_config_ref,
                     func.row_number().over(partition_by=ReviewInstance.node_id, order_by=(ReviewInstance.created_at.desc(), ReviewInstance.review_instance_id.desc())).label("rn"))
     ranked = ranked.where(ReviewInstance.node_id.in_(ids), ReviewInstance.review_scope == "full_content").subquery()
     qualities = {r.node_id: r for r in db.execute(select(ranked).where(ranked.c.rn == 1))}
@@ -155,7 +157,13 @@ def _projection_rows(db, ids, baseline):
             if key:
                 fields[key] = 1
             when = q.created_at.replace(tzinfo=q.created_at.tzinfo or timezone.utc).astimezone(CST)
-            row["quality"] = {"month": when.strftime("%Y-%m"), **fields}
+            month = when.strftime("%Y-%m")
+            if q.trigger == SAMPLE_TRIGGER and q.rule_version == SAMPLE_VERSION:
+                # The immutable reference freezes the verified CST upload cohort, not the review date.
+                month = q.rule_config_ref.split("/", 1)[0]
+                if not local_day(month + "-01"):
+                    raise SnapshotUnavailable("sample_month_invalid")
+            row["quality"] = {"month": month, **fields}
         result[node] = row
         if d and not d.is_folder and d.size > 0:
             capacities[node] = (ws, d.size)
