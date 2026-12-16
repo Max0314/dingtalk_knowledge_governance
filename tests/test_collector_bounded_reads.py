@@ -24,6 +24,38 @@ def collector(tmp_path):
     bind.dispose()
 
 
+def test_rotating_backlog_preserves_latest_and_reaches_middle(collector):
+    sessions, _, _ = collector
+    with sessions.begin() as db:
+        db.add_all(FileAuditEvent(biz_id=str(i), gmt_create=i) for i in range(1200))
+    seen=set()
+    for _ in range(3):
+        with sessions.begin() as db:
+            ids=audit_bridge._bridge_window(db)
+            assert 1200 in ids and len(ids)<=500
+            seen.update(ids)
+    assert len(seen)==1200
+
+
+def test_coalesced_requests_never_mix_event_proofs():
+    class Client:
+        def __init__(self): self.groups=[]
+        async def batch_query_wiki_nodes(self, ids, operator):
+            self.groups.append(ids)
+            return [dict(node_id=n) for n in ids+["unrelated"]]
+    async def exercise():
+        client=Client()
+        batch=audit_bridge._NodeBatcher(client, "service")
+        a,b,c=await asyncio.gather(batch.query(["1","2"]),batch.query(["2","3"]),batch.query(["2"]))
+        assert client.groups==[["1","2","3"]]
+        assert a==[dict(node_id="1"),dict(node_id="2")]
+        assert b==[dict(node_id="2"),dict(node_id="3")]
+        assert c==[dict(node_id="2")]
+        assert await batch.query([str(i) for i in range(31)]) == []
+        await batch.close()
+    asyncio.run(exercise())
+
+
 def add_event(sessions, key='event', **overrides):
     values=dict(event_key=key,biz_id='123456',gmt_create=int(utcnow().timestamp()*1000),
                 resource='same-title.adoc',extension='adoc',action_view='创建文档',module_view='团队空间')

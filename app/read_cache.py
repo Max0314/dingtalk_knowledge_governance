@@ -35,7 +35,7 @@ ENDPOINTS = {
     "metrics_workspace_months", "uploader_months_api", "uploaders_api",
     "uploader_detail_api", "uploader_breakdown_api", "org_rollup_api",
     "departments_api", "baseline_folders", "baseline_files", "files_unified",
-    "reviews_list", "workspace_options", "department_options", "workspaces", "documents",
+    "workspace_options", "department_options", "documents",
 }
 MAX_KEYS = 256
 MAX_BYTES = 32 * 1024 * 1024
@@ -258,7 +258,7 @@ def install(app):
 def _maintain():
     # Core screens prewarm after startup, independently of the first viewer.
     core = ["file_inventory", "metrics_monthly", "metrics_increments_tree",
-            "uploader_months_api", "files_unified", "workspaces", "reviews_list"]
+            "uploader_months_api", "files_unified"]
     while not _stop.is_set():
         if enabled():
             try:
@@ -269,7 +269,8 @@ def _maintain():
                         ReadCacheEntry.generated_at > utcnow() - timedelta(hours=1)
                     ).order_by(ReadCacheEntry.generated_at.desc()).limit(MAX_KEYS)).all()
                     targets.update({(row.endpoint, row.cache_key): row.parameters for row in rows
-                                    if row.endpoint in _registry and row.cache_key == _key(row.endpoint, row.parameters)})
+                                    if row.endpoint in _registry and row.endpoint != 'baseline_folders'
+                                    and row.cache_key == _key(row.endpoint, row.parameters)})
                     db.execute(delete(ReadCacheEntry).where(
                         ReadCacheEntry.lease_until.is_(None),
                         or_(ReadCacheEntry.generated_at < utcnow() - timedelta(days=1),

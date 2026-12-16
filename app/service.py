@@ -117,7 +117,14 @@ def document_dict(doc: Document, review: ReviewInstance | None = None, rerun_cou
 
 
 def workspace_dict(ws: Workspace, db: Session) -> dict:
-    total = db.scalar(select(func.count()).select_from(Document).where(Document.workspace_id == ws.workspace_id, Document.is_folder.is_(False), Document.is_deleted.is_(False))) or 0
+    from . import page_metrics
+    from .bi_models import BIInventory
+    if page_metrics.enabled():
+        page_metrics.ready(db)
+        total = db.scalar(select(BIInventory.file_count).where(BIInventory.workspace_id == ws.workspace_id)) or 0
+    else:
+        total = db.scalar(select(func.count()).select_from(Document).where(Document.workspace_id == ws.workspace_id,
+                          Document.is_folder.is_(False), Document.is_deleted.is_(False))) or 0
     roles = db.scalars(select(WorkspaceRole).where(WorkspaceRole.workspace_id == ws.workspace_id)).all()
     return {"workspace_id": ws.workspace_id, "name": ws.name, "description": ws.description, "url": ws.url, "source_created_at": ws.source_created_at, "source_updated_at": ws.source_updated_at, "creator_key": ws.creator_key, "owner_department_id": ws.owner_department_id, "owner_department_name": ws.owner_department_name, "owner_biz_group_name": ws.owner_biz_group_name, "document_count": total, "administrators": [r.display_name or r.employee_key for r in roles if r.role == "administrator"], "reviewers": [r.display_name or r.employee_key for r in roles if r.role == "reviewer"], "synced_at": iso(ws.synced_at)}
 
@@ -400,6 +407,8 @@ async def _upsert_document(db: Session, settings: Settings, run: SyncRun, worksp
     if parent_node_id or is_new:
         # 遍历路径天然知道父节点：写入并清掉"目录待定"（审计直建的文档
         # 在此被每月核对补准归属）。
+        if parent_node_id and parent_node_id != doc.parent_node_id:
+            doc.path = ""
         doc.parent_node_id = parent_node_id or doc.parent_node_id or ""
         doc.directory_pending = False
     if doc.is_deleted:  # seen again — a recycle-bin restore, not a new document

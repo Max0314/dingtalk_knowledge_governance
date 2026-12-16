@@ -5,6 +5,16 @@ from sqlalchemy.orm import Mapped, mapped_column
 from .db import Base, id_string, utcnow
 
 
+class ManagedReviewRun(Base):
+    __tablename__ = "kg_managed_review_runs"
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)
+    month: Mapped[str] = mapped_column(String(7), primary_key=True)
+    state: Mapped[str] = mapped_column(String(24), default="running")
+    summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class RDPilotControl(Base):
     __tablename__ = "kg_rd_pilot_control"
     id: Mapped[int] = mapped_column(primary_key=True)

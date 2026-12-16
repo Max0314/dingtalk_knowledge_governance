@@ -1,0 +1,111 @@
+.gov,.gov-drawer{color:#193346;font-size:14px;font-variant-numeric:tabular-nums}
+.gov :is(button,a,select),.gov-tabs a,.gov-link{cursor:pointer}
+.gov :focus-visible,.gov-drawer :focus-visible,.gov-tabs a:focus-visible{outline:3px solid #56bcaf;outline-offset:2px}
+.gov-metrics,.ops-steps,.ops-meters{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+.gov-metrics{margin-bottom:18px;min-height:108px}
+.gov-metric,.ops-step,.ops-meters article{position:relative;background:white;border:1px solid var(--kg-edge);border-radius:16px;padding:18px 20px;box-shadow:0 2px 5px #25476605}
+.gov-metric:first-child{background:linear-gradient(110deg,#def3ed,#effaf7);border-color:#bde4d9}
+.gov-metric>span,.ops-step>span,.ops-meters span{color:#506c7c;font-weight:600}
+.gov-count{font-size:31px;font-weight:720;line-height:1.2;margin-top:9px;letter-spacing:-.5px}
+.gov-count small{font-weight:500;font-size:13px;color:#557084;margin-left:6px}
+.gov-metric i{position:absolute;right:16px;top:16px;font:19px/30px system-ui;width:30px;text-align:center;color:#327770;background:#e6f2f2;border-radius:10px}
+.gov-metric:nth-child(2) i{color:#4061ac;background:#edf2ff}
+.gov-metric:nth-child(4) i{color:#ad6315;background:#fff4e3}
+.gov .gov-panel{padding:0;overflow:hidden;border-radius:16px}
+.gov-tools,.gov-tabs,.gov-strip,.gov-actions,.gov-input,.gov-date,.gov-pager,.gov-pager>div,.gov-check,.gov-drawer header,.ops-heading,.ops-flags{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.gov-tools{padding:20px 20px 12px}
+.gov-tools .input,.gov-date,.gov-input,.gov-tools .primary,.ops-rule select.input{border-radius:10px;height:42px;width:auto;font-size:14px}
+.gov-tools .input,.gov-input,.gov-date{background:#fff;border:1px solid #d2dfe8;color:#294557;padding:0 12px}
+.gov-input{flex:1 1 270px;flex-wrap:nowrap}
+.gov-input svg{width:18px;flex:none;color:#678098}
+.gov-date{color:#557084}
+.gov-date input,.gov-input input{font:inherit;color:#173649;width:133px;background:none;border:0;outline:0!important}
+.gov-input input{width:100%;min-width:0}
+.gov-input:focus-within,.gov-date:focus-within{border-color:var(--kg-accent);box-shadow:0 0 0 3px #087f7515}
+.gov-link,.gov-title{display:inline-block;background:none;border:0;padding:4px;color:#08796e;font:inherit;font-weight:600;text-align:left;text-decoration:none}
+.gov-link:hover,.gov-title:hover{color:#075751;text-decoration:underline}
+.gov-link+.gov-link{margin-left:6px}
+.gov-strip,.gov-pager,.gov-check,.ops-heading,.gov-drawer header{justify-content:space-between}
+.gov-strip{padding:4px 20px 16px}
+.gov-muted,.gov-strip>span,.gov-pager,.ops-heading>span,.gov-drawer dt,.ops-step small,.ops-meters small{font-size:13px;color:#60768a}
+.gov-tabs{gap:4px}
+.gov-tabs :is(button,a){font:inherit;font-size:14px;padding:7px 13px;background:none;border:none;color:#496173;border-radius:9px;text-decoration:none}
+.gov-tabs :is(button,a):hover{background:#f1f6f6}
+.gov-tabs [aria-pressed=true],.gov-tabs a[aria-current=page]{background:var(--kg-soft);color:#076b60;font-weight:700}
+.gov-table{width:100%;font-size:14px;text-align:left;border-collapse:collapse;line-height:1.5;color:#2d475b}
+.gov-table th,.gov-table td{padding:13px 14px;vertical-align:middle;border-bottom:1px solid #edf1f5;white-space:normal;overflow-wrap:anywhere}
+.gov-table th{font-size:13px;background:#f5f8fb;color:#577085;white-space:nowrap;font-weight:600}
+.gov-table :is(th,td):first-child{padding-left:22px;width:30%}
+.gov-table :is(th,td):last-child{padding-right:20px}
+.gov-table tbody tr:hover{background:#f5fbfa}
+.gov-table small{display:block;font-size:12px;color:#61798d;margin-top:4px}
+.gov-title{padding:0;line-height:1.55;font-size:15px;color:#163448;overflow-wrap:anywhere}
+.gov-level{margin-right:3px;color:#3a607e}
+.gov-tag,.ops-flags span{display:inline-flex;font-size:12px;border-radius:7px;padding:3px 8px;background:#ebf2fa;color:#345b8e;white-space:nowrap}
+.gov-tag.ok{background:#e4f6ee;color:#12735c}
+.gov-tag.attention,.ops-warning{background:#fff2df;color:#905116}
+.gov-score{font-size:18px}
+.gov-pager{padding:16px 20px}
+.gov-pager>div{gap:4px}
+.gov-pager button,.gov-pager select{padding:6px 9px;border:1px solid var(--kg-edge);background:#fff;border-radius:8px;color:#425d70}
+.gov-pager button:disabled{cursor:default;opacity:.5}
+.gov-pager button[aria-current],.gov-pager button:enabled:hover{background:#08796e;color:white}
+.gov [data-status]:not(:empty){padding:12px 20px;color:#536d7e;background:#f3f9fa}
+.gov-drawer{position:fixed;inset:0 0 0 auto;margin:0;width:min(520px,100%);height:100dvh;max-width:none;max-height:none;padding:0 26px 32px;border:none;box-shadow:-10px 0 45px #16294416;overflow-y:auto;overscroll-behavior:contain}
+.gov-drawer::backdrop{background:#102d4647}
+body:has(.gov-drawer[open]){overflow:hidden}
+.gov-drawer header{position:sticky;top:0;background:white;padding:18px 0;border-bottom:1px solid var(--kg-edge)}
+.gov-drawer h2{font-size:22px;overflow-wrap:anywhere;margin:23px 0 14px}
+.gov-drawer dl div{display:grid;grid-template-columns:92px 1fr;gap:14px;padding:9px 0}
+.gov-drawer dd{margin:0;overflow-wrap:anywhere}
+.gov-result,.ops-warning{border-radius:10px;padding:14px 18px}
+.gov-result{background:var(--kg-soft);color:var(--kg-deep)}
+.gov-result b{font-size:22px;margin-right:12px}
+.gov-check{border-bottom:1px solid #eef2f6;padding:11px 0;flex-wrap:nowrap}
+.gov-check b{white-space:nowrap}
+.ops-tabs{margin-bottom:15px}
+.ops-tabs a{padding:9px 16px}
+.ops-steps,.ops-meters{grid-template-columns:repeat(3,minmax(0,1fr))}
+.ops-step{background:#f7fafc;border-radius:12px;box-shadow:none}
+.ops-step>span:before{display:inline-block;content:'';width:8px;height:8px;border-radius:50%;background:#10a88f;margin-right:8px}
+.ops-step.off>span:before{background:#91a5b7}
+.ops-step.warn>span:before{background:#e19243}
+.ops-step strong,.ops-meters b{display:block;font-size:19px;margin:10px 0 5px}
+.ops-flags{margin:14px 0;gap:8px}
+.ops-flags span{color:#4d687a;background:#f1f5f8}
+.ops-heading{margin:24px 0 14px}
+.ops-heading h2,.gov-rule h2{margin:0}
+.ops-meters progress{display:block;width:100%;height:8px;margin:12px 0;border:none;accent-color:#168678}
+.ops-meters progress::-webkit-progress-bar{background:#eaf1f4;border-radius:5px}
+.ops-meters progress::-webkit-progress-value{background:#168678;border-radius:5px}
+.ops-table{min-width:645px}
+.ops-table :is(th,td):first-child{width:auto}
+.ops-rule .ops-heading{margin-top:0}
+.ops-rule p{line-height:1.8}
+.ops-tabs+.grid:has(.gov-model){grid-template-columns:minmax(0,1fr)}
+.gov-model summary{font-weight:650;cursor:pointer;color:#076b60}
+.gov-model form{margin-top:16px}
+.gov-model-list{min-width:0}
+.gov-model-list .controls{flex-wrap:wrap}
+@media(max-width:1180px){
+  .gov-tools{gap:8px}.gov-input{flex-basis:100%}.gov-table td{padding:12px 9px}
+  .gov-metric i{display:none}.ops-step,.ops-meters article{padding:14px}
+}
+@media(max-width:840px){
+  .gov-metrics{grid-template-columns:1fr 1fr;gap:9px;min-height:170px}
+  .gov-metric{padding:12px 14px}.gov-count{font-size:24px;margin-top:6px}
+  .gov-tools,.gov-strip,.gov-pager{padding:12px}.gov-tools select.input,.gov-date{flex:1;min-width:0}
+  .gov-tabs{gap:1px}.gov-tabs :is(button,a){padding:7px;font-size:13px}
+  .ops-steps,.ops-meters{grid-template-columns:1fr}
+  .gov-panel .gov-table,.gov-panel tbody{display:block}
+  .gov-panel .gov-table thead{display:none}
+  .gov-panel .gov-table tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border-top:1px solid #dce6ec;padding:12px;gap:9px}
+  .gov-panel .gov-table td{padding:0!important;border:0;width:100%!important;font-size:13px}
+  .gov-panel .gov-table td:first-child{grid-column:1/-1}
+  .gov-panel .gov-table td::before{content:attr(data-k);display:block;font-size:11px;color:#718498}
+  .gov-panel .gov-table td:last-child{grid-column:1/-1}
+  .gov-panel .gov-table small{display:inline;margin-left:6px}
+  .gov-panel .gov-table td:first-child small{display:block;margin:4px 0}
+  .gov-pager>div{flex-wrap:wrap}.gov-pager button{padding:5px 7px}
+  .gov-date{flex-basis:100%}.gov-input{min-width:0}
+}

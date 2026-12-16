@@ -25,8 +25,6 @@ class IntegrationError(RuntimeError):
 class DingtalkClient:
     def __init__(self, settings: Settings):
         self.settings = settings
-        self._token = ""
-        self._token_expires_at = 0.0
         self._shared_http = None
 
     @asynccontextmanager
@@ -51,8 +49,10 @@ class DingtalkClient:
     async def _token_value(self) -> str:
         if not self.configured():
             raise IntegrationError("dingtalk_not_configured", "缺少 DINGTALK_APP_KEY 或 DINGTALK_APP_SECRET。")
-        if self._token and self._token_expires_at > time.time() + 30:
-            return self._token
+        from .dingtalk_tokens import access_token
+        return await access_token(self.settings, self._fetch_token)
+
+    async def _fetch_token(self):
         reserve_call(self.settings, "oauth.accessToken")
         response = await self._request("POST",
                 "https://api.dingtalk.com/v1.0/oauth2/accessToken",
@@ -61,11 +61,13 @@ class DingtalkClient:
         if response.is_error:
             raise IntegrationError("dingtalk_token_failed", "钉钉应用 token 获取失败。", response.status_code)
         payload = response.json()
-        self._token = payload.get("accessToken", "")
-        self._token_expires_at = time.time() + int(payload.get("expireIn", 7200))
-        if not self._token:
+        token = payload.get("accessToken", "") if isinstance(payload, dict) else ""
+        if not isinstance(token, str) or not token:
             raise IntegrationError("dingtalk_token_invalid", "钉钉 token 响应缺少 accessToken。")
-        return self._token
+        try:
+            return token, max(0, int(payload.get("expireIn", 7200)))
+        except (TypeError, ValueError, OverflowError):
+            raise IntegrationError("dingtalk_token_invalid", "钉钉令牌有效期异常。", 502) from None
 
     async def _get(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
         interface = {"/wiki/nodes": "wiki.nodes", "/wiki/workspaces": "wiki.workspaces"}.get(path, "wiki.workspaceDetail")

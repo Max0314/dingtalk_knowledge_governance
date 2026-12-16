@@ -2,6 +2,21 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 const source=fs.readFileSync(require('node:path').join(__dirname,'../static/app.js'),'utf8');
 const helpers=source.slice(source.indexOf('function beijingTime'),source.indexOf('/* ---- charts ----'));
 
+test('usage summary only compares current month interfaces with total attempts',()=>{
+  const src=fs.readFileSync(require('node:path').join(__dirname,'../static/operations.js'),'utf8');
+  const context=vm.createContext({nf:String,esc:String});
+  vm.runInContext(src,context);
+  const data={month:'2026-12',monthly:100,usage:{items:[
+    {interface:'total',period:'month:2026-12',calls:100},
+    {interface:'storage.search',period:'day:2026-12-01',calls:50},
+    {interface:'wiki.batchQuery',period:'month:2026-11',calls:1000},
+    {interface:'oauth.accessToken',period:'month:2026-12',calls:26}
+  ]}};
+  assert.match(context.requestBreakdown(data),/获取访问令牌.*26\.0%/);
+  assert.doesNotMatch(context.requestBreakdown(data),/total|搜索|核实文件节点/);
+  assert.equal(context.requestBreakdown({...data,monthly:0}),'');
+});
+
 test('header and pause notice load independently of overview and can retry',async()=>{
   const pill={},notice={hidden:true},requests=[];let fail=true;
   const context=vm.createContext({AbortController,setTimeout,clearTimeout,Intl,Date,Number,

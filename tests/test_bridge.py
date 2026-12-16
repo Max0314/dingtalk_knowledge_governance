@@ -71,6 +71,8 @@ def env(monkeypatch):
                           source_created_at=gmt_iso(), source_updated_at=gmt_iso()))
         db.commit()
     settings = get_settings().model_copy(update={"bridge_enabled": True, "bridge_debounce_seconds": 900,
+                                                 # This suite exercises the legacy review queue in demo mode.
+                                                 "review_enabled": True,
                                                  "bridge_walks_enabled": True,
                                                  "bridge_locator_enabled": False,
                                                  "bridge_sweep_max_governed": 999})  # 旧测试保留试点兜底扫语义
@@ -102,8 +104,17 @@ def run_bridge(settings):
         return audit_bridge.process_audit_events(db, settings)
 
 
-def test_wiki_event_sweeps_governed_set_with_debounce(env):
+@pytest.fixture
+def demo_locator_miss(monkeypatch):
+    # The demo fallback only runs after an actual locator miss. Never call DingTalk.
+    async def empty_search(*args, **kwargs):
+        return []
+    monkeypatch.setattr(audit_bridge.DingtalkClient, "search_dentries", empty_search)
+
+
+def test_wiki_event_sweeps_governed_set_with_debounce(env, demo_locator_miss):
     settings, walks, _ = env
+    settings = locator_settings(settings)
     add_event("tb-1", "桥接测试文档", "99001", received=old_received())  # 过期→死信归档路径
     summary = run_bridge(settings)
     assert summary["wiki_events"] == 1 and summary["matched"] == 1
@@ -128,8 +139,9 @@ def test_non_wiki_event_never_walks(env):
     assert summary["wiki_events"] == 0 and summary["walks"] == [] and walks == []
 
 
-def test_failed_walk_does_not_retry_immediately(env):
+def test_failed_walk_does_not_retry_immediately(env, demo_locator_miss):
     settings, walks, fail_next = env
+    settings = locator_settings(settings)
     fail_next.extend([True] * 10)  # every governed workspace fails this round
     add_event("tb-4", "任意文件.docx")
     first = run_bridge(settings)
@@ -1476,7 +1488,7 @@ def test_modify_event_merges_into_window_even_same_timestamp(env, monkeypatch):
         # 到点收割：把窗口拨到过去，收割器应入队一次合并评审
         doc.review_due_at = doc.review_due_at - td(hours=2)
         db.commit()
-        harvested = service.harvest_due_reviews(db, get_settings())
+        harvested = service.harvest_due_reviews(db, org)
         assert harvested >= 1
         jobs = db.scalars(select(ReviewJob).where(ReviewJob.node_id == "mod-doc-1")).all()
         assert [job.trigger for job in jobs] == ["modify_merged"]

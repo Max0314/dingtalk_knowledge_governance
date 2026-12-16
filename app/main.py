@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -728,34 +729,61 @@ async def notification_test(payload: NotifyTestRequest):
 
 @app.get("/api/v1/reviews")
 def reviews_list(verdict: str = Query(default="", pattern="^$|^(pass|return|manual_review)$"),
-                 query: str = "", department: str = "", uploader: str = "",
+                 query: str = "", department: str = "", uploader: str = "", workspace_id: str = "", genre: str = "",
+                 source: Literal["", "sample", "other"] = "",
+                 sort: Literal["recent", "low", "high", "oldest"] = "recent",
                  month: str = Query(default="", pattern=r"^$|^\d{4}-(0[1-9]|1[0-2])$"),
                  offset: int = Query(default=0, ge=0),
                  limit: int = Query(default=50, ge=1, le=200), db: Session = Depends(db_session)):
-    stmt = select(ReviewInstance, Document).join(Document, Document.node_id == ReviewInstance.node_id)
+    from .rd_review_rubric import SAMPLE_TRIGGER
+    r, d, w = ReviewInstance, Document, Workspace
+    sample = and_(r.trigger == SAMPLE_TRIGGER, r.review_scope == "full_content")
+    stmt = (select(r, d, w.name, w.owner_department_name).select_from(r)
+            .join(d, d.node_id == r.node_id).join(w, w.workspace_id == d.workspace_id))
     if verdict:
-        stmt = stmt.where(ReviewInstance.verdict == verdict)
-    if query:
-        stmt = stmt.where(Document.name.contains(query))
-    if month:  # 文档业务入库月，不是评审实例创建月
-        stmt = stmt.where(func.coalesce(ReviewInstance.sample_month, func.substr(Document.source_created_at, 1, 7)) == month)
-    if department:  # 知识库归属部门
-        stmt = stmt.where(Document.workspace_id.in_(
-            select(Workspace.workspace_id).where(Workspace.owner_department_name.contains(department))))
+        stmt = stmt.where(r.verdict == verdict)
+    if source:
+        stmt = stmt.where(sample if source == "sample" else ~sample)
+    if workspace_id:
+        stmt = stmt.where(d.workspace_id == workspace_id)
+    if genre:
+        stmt = stmt.where(r.genre == genre)
+    for word in query.strip().split()[:5]:
+        stmt = stmt.where(or_(*(field.contains(word, autoescape=True) for field in
+                                (d.name, w.name, w.owner_department_name, d.uploader_name, r.genre, r.rule_version))))
+    if month:
+        stmt = stmt.where(func.coalesce(r.sample_month, func.substr(d.source_created_at, 1, 7)) == month)
+    if department:
+        stmt = stmt.where(w.owner_department_name.contains(department, autoescape=True))
     if uploader:
-        stmt = stmt.where(or_(Document.uploader_name.contains(uploader), Document.uploader_key == uploader))
-    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    rows = db.execute(stmt.order_by(ReviewInstance.created_at.desc()).offset(offset).limit(limit)).all()
-    return {"total": total, "offset": offset, "limit": limit,
-            "items": [{"review_instance_id": r.review_instance_id, "node_id": d.node_id, "document_name": d.name,
-                       "workspace_id": d.workspace_id, "uploader_name": d.uploader_name,
-                       "department_name": d.department_name, "ai_score": round(r.formal_score, 1) if r.formal_score is not None else None,
-                       "document_created_at": d.source_created_at,
-                       "upload_month": r.sample_month or (d.source_created_at or "")[:7],
-                       "verdict": r.verdict, "genre": r.genre, "tier": r.tier, "review_scope": r.review_scope, "trigger": r.trigger,
-                       "rule_version": r.rule_version, "rule_config_ref": r.rule_config_ref,
-                       "created_at": r.created_at.isoformat() if r.created_at else None}
-                      for r, d in rows]}
+        stmt = stmt.where(or_(d.uploader_name.contains(uploader, autoescape=True), d.uploader_key == uploader))
+    score = case((sample, r.formal_score))
+    total, scored, avg, held = db.execute(stmt.with_only_columns(
+        func.count(), func.count(score), func.avg(score), func.count(case((r.verdict == "manual_review", 1)))
+    )).one()
+    order = {"low": [r.formal_score.is_(None), r.formal_score.asc()],
+             "high": [r.formal_score.is_(None), r.formal_score.desc()],
+             "oldest": [r.created_at.asc()], "recent": []}[sort]
+    from sqlalchemy.orm import load_only
+    stmt = stmt.options(
+        load_only(r.review_instance_id, r.trigger, r.review_scope, r.ai_score, r.verdict, r.rule_version,
+                  r.rule_config_ref, r.genre, r.tier, r.created_at),
+        load_only(d.node_id, d.name, d.workspace_id, d.uploader_name, d.department_name, d.source_created_at))
+    rows = db.execute(stmt.order_by(*order, r.created_at.desc(), r.review_instance_id.desc())
+                      .offset(offset).limit(limit)).all()
+    return {"total": total, "offset": offset, "limit": limit, "summary": {
+            "scored": scored, "average": round(float(avg), 2) if avg is not None else None, "held": held},
+            "items": [{"review_instance_id": rev.review_instance_id, "node_id": doc.node_id, "document_name": doc.name,
+                       "workspace_id": doc.workspace_id, "workspace_name": name, "owner_department": owner,
+                       "uploader_name": doc.uploader_name, "department_name": doc.department_name,
+                       "ai_score": round(rev.formal_score, 1) if rev.formal_score is not None else None,
+                       "document_created_at": doc.source_created_at,
+                       "upload_month": rev.sample_month or (doc.source_created_at or "")[:7],
+                       "verdict": rev.verdict, "genre": rev.genre, "tier": rev.tier, "review_scope": rev.review_scope,
+                       "trigger": rev.trigger, "sample": rev.trigger == SAMPLE_TRIGGER and rev.review_scope == "full_content",
+                       "rule_version": rev.rule_version, "rule_config_ref": rev.rule_config_ref,
+                       "created_at": rev.created_at.isoformat() if rev.created_at else None}
+                      for rev, doc, name, owner in rows]}
 
 
 @app.get("/api/v1/audit/status", dependencies=[Depends(require_admin)])
@@ -816,6 +844,8 @@ def department_options(db: Session = Depends(db_session)):
 
 @app.get("/api/v1/workspaces")
 def workspaces(query: str = "", level: str = "", department: str = "", creator: str = "", admin: str = "",
+               missing: Literal["", "department", "admin", "empty"] = "",
+               sort: Literal["name", "files", "size", "recent"] = "name",
                offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=200),
                db: Session = Depends(db_session)):
     """Registry listing with level classification (C/D/P/I by name prefix),
@@ -825,6 +855,10 @@ def workspaces(query: str = "", level: str = "", department: str = "", creator: 
     rows = db.scalars(select(Workspace).where(Workspace.is_active.is_(True))
                       .order_by(Workspace.name)).all()
     doc_counts = metrics._live_workspace_counts(db)
+    from .bi_models import BIInventoryCapacity, BIInventoryCapacityState, BIProjectionState
+    cap, projection = db.get(BIInventoryCapacityState, 1), db.get(BIProjectionState, 1)
+    sizes = {x.workspace_id: x for x in db.scalars(select(BIInventoryCapacity))} if (
+        cap and cap.complete and projection and projection.seed_complete and cap.baseline_id == projection.baseline_id) else {}
     roles: dict[str, dict[str, list[str]]] = {}
     for role_row in db.scalars(select(WorkspaceRole)).all():
         bucket = roles.setdefault(role_row.workspace_id, {"administrator": [], "reviewer": []})
@@ -840,7 +874,11 @@ def workspaces(query: str = "", level: str = "", department: str = "", creator: 
         level_code = workspace_level(ws.name)
         admins = roles.get(ws.workspace_id, {}).get("administrator", [])
         creator_name = creator_names.get(ws.creator_key, "") or ws.creator_key
+        size = sizes.get(ws.workspace_id)
         entry = {"workspace_id": ws.workspace_id, "name": ws.name, "url": ws.url,
+                 "known_files": size.known_count if size else 0,
+                 "size_bytes": str(size.size_bytes) if size and size.known_count else None,
+                 "unassigned": ws.owner_department_name.strip() in ("", "未映射", "未登记归属"),
                  "level": level_code, "level_label": WORKSPACE_LEVEL_LABELS.get(level_code, "其他"),
                  "department_name": ws.owner_department_name, "biz_group_name": ws.owner_biz_group_name,
                  "creator": creator_name, "administrators": admins,
@@ -851,7 +889,15 @@ def workspaces(query: str = "", level: str = "", department: str = "", creator: 
         items.append(entry)
 
     def keep(entry: dict) -> bool:
-        if query and query.lower() not in entry["name"].lower():
+        fields = [entry[k] for k in ("name", "department_name", "biz_group_name", "creator")]
+        words = " ".join(filter(None, [*fields, *entry["administrators"], *entry["reviewers"]])).casefold()
+        if any(term not in words for term in query.casefold().split()[:5]):
+            return False
+        if missing == "department" and not entry["unassigned"]:
+            return False
+        if missing == "admin" and entry["administrators"]:
+            return False
+        if missing == "empty" and entry["document_count"]:
             return False
         if level and entry["level"] != level.upper():
             return False
@@ -864,6 +910,9 @@ def workspaces(query: str = "", level: str = "", department: str = "", creator: 
         return True
 
     filtered = [entry for entry in items if keep(entry)]
+    if sort != "name":
+        filtered.sort(key={"files": lambda e: e["document_count"], "size": lambda e: int(e["size_bytes"] or -1),
+                           "recent": lambda e: e["synced_at"] or ""}[sort], reverse=True)
     context = metrics.snapshot_context(db)  # 一次请求只解析一次基线快照
     level_facets: dict[str, int] = {}
     for entry in filtered:
@@ -871,6 +920,9 @@ def workspaces(query: str = "", level: str = "", department: str = "", creator: 
     # The registry page's four headline cards used to cost a second request to
     # /metrics/coverage, whose full per-workspace payload it then threw away.
     return {"total": len(filtered), "total_all": len(items), "offset": offset, "limit": limit,
+            "filtered": {"files": sum(e["document_count"] for e in filtered),
+                         "unassigned": sum(e["unassigned"] for e in filtered),
+                         "no_admin": sum(not e["administrators"] for e in filtered)},
             "levels": [{"level": key, "label": WORKSPACE_LEVEL_LABELS.get(key, "其他"), "count": value}
                        for key, value in sorted(level_facets.items())],
             "summary": metrics.coverage_summary(db, context, doc_counts),
@@ -879,11 +931,32 @@ def workspaces(query: str = "", level: str = "", department: str = "", creator: 
 
 
 @app.get("/api/v1/workspaces/{workspace_id}")
-def workspace_detail(workspace_id: str, db: Session = Depends(db_session)):
+def workspace_detail(workspace_id: str, request: Request, db: Session = Depends(db_session)):
     ws = db.get(Workspace, workspace_id)
     if not ws: raise HTTPException(404, "知识库不存在")
     result = workspace_dict(ws, db)
-    result["monthly_document_counts"] = [{"month": x[0] or "未知", "count": x[1]} for x in db.execute(select(func.substr(Document.source_created_at, 1, 7), func.count()).where(Document.workspace_id == workspace_id, Document.is_folder.is_(False)).group_by(func.substr(Document.source_created_at, 1, 7))).all()]
+    try:
+        require_admin(request)
+    except HTTPException as exc:
+        if exc.status_code != 403:
+            raise
+        result["can_manage"] = False
+    else:
+        result["can_manage"] = True
+        roles = list(db.scalars(select(WorkspaceRole).where(WorkspaceRole.workspace_id == workspace_id)))
+        result["administrator_keys"] = [r.employee_key for r in roles if r.role == "administrator"]
+        result["reviewer_keys"] = [r.employee_key for r in roles if r.role == "reviewer"]
+    from . import page_metrics
+    from .bi_models import BIUploadDay
+    if page_metrics.enabled():
+        monthly = select(BIUploadDay.month, func.sum(BIUploadDay.file_count)).where(
+            BIUploadDay.workspace_id == workspace_id).group_by(BIUploadDay.month)
+    else:
+        month = func.substr(Document.source_created_at, 1, 7)
+        monthly = select(month, func.count()).where(Document.workspace_id == workspace_id,
+                  Document.is_folder == false(), Document.is_deleted == false()).group_by(month)
+    result["monthly_document_counts"] = [{"month": m or "未知", "count": int(n)} for m, n in sorted(
+        db.execute(monthly), key=lambda row: row[0] or "")]
     return result
 
 
@@ -894,8 +967,19 @@ def patch_governance(workspace_id: str, body: GovernancePatch, request: Request,
     ws = db.get(Workspace, workspace_id)
     if not ws: raise HTTPException(404, "知识库不存在")
     ws.owner_department_id, ws.owner_department_name, ws.owner_biz_group_name = body.owner_department_id, body.owner_department_name or "未映射", body.owner_biz_group_name or "未映射"
-    db.query(WorkspaceRole).filter(WorkspaceRole.workspace_id == workspace_id).delete()
-    db.add_all([WorkspaceRole(workspace_id=workspace_id, employee_key=x, display_name=x, role="administrator") for x in body.administrators] + [WorkspaceRole(workspace_id=workspace_id, employee_key=x, display_name=x, role="reviewer") for x in body.reviewers])
+    wanted = {(role, key.strip()) for role, values in (("administrator", body.administrators),
+              ("reviewer", body.reviewers)) for key in values if key.strip()}
+    if any(len(key) > 128 for _, key in wanted):
+        raise HTTPException(422, "员工标识过长。")
+    for role in db.scalars(select(WorkspaceRole).where(WorkspaceRole.workspace_id == workspace_id,
+                           WorkspaceRole.role.in_(("administrator", "reviewer")))):
+        item = (role.role, role.employee_key)
+        if item in wanted:
+            wanted.remove(item)
+        else:
+            db.delete(role)
+    db.add_all(WorkspaceRole(workspace_id=workspace_id, employee_key=k, display_name=k, role=r)
+               for r, k in sorted(wanted))
     db.commit()
     return workspace_dict(ws, db)
 
@@ -990,9 +1074,11 @@ def _record_history(db: Session, item: ModelConfig, action: str) -> None:
 
 @app.get("/api/v1/model-configs", dependencies=[Depends(require_admin)])
 def model_configs(db: Session = Depends(db_session)):
+    from .rd_review_rubric import SAMPLE_VERSION
+    settings = get_settings()
     return {"items": [_model_dict(x) for x in db.scalars(select(ModelConfig).order_by(ModelConfig.updated_at.desc())).all()],
-            "automation_paused": get_settings().metadata_only or not get_settings().review_enabled,
-            "rule_version": "V1.1",
+            "automation_paused": not settings.rd_managed_enabled and (settings.metadata_only or not settings.review_enabled),
+            "rule_version": SAMPLE_VERSION,
             "api_key_policy": "API Key 可页面配置（仅存数据库、接口只回掩码）或环境变量注入；留空表示沿用已存密钥。"}
 
 
@@ -1310,11 +1396,24 @@ def runtime_status(db: Session = Depends(db_session)):
             'bi_enabled': settings.bi_push_enabled,
             'bi_updated_at': push.last_success_at.isoformat() if push and push.last_success_at else None,
             'review_enabled': settings.review_enabled and not settings.metadata_only,
+            'managed_configured': settings.rd_managed_enabled,
             'notify_enabled': settings.notify_enabled and not settings.metadata_only,
             'scan': {'enabled': settings.full_scan_enabled, 'month': month,
                      'status': cycle.status if cycle else 'not_started', 'total': sum(counts.values()),
                      'succeeded': counts.get('succeeded', 0), 'failed': counts.get('dead_letter', 0),
                      'remaining': sum(counts.values())-counts.get('succeeded', 0)}}
+
+
+@app.get("/api/v1/operations", dependencies=[Depends(require_admin)])
+def operations_status(db: Session = Depends(db_session)):
+    from .operations import status
+    return status(db, get_settings(), runtime_status(db))
+
+
+@app.get("/api/v1/operations/rules")
+def formal_rules():
+    from .operations import rules
+    return rules(get_settings())
 
 
 @app.get("/api/v1/diagnostics/connectivity", dependencies=[Depends(require_admin)])
@@ -1481,6 +1580,9 @@ def static_files(request: Request, path: str):
     # successful JSON response until parsing fails much later.
     if path.startswith("api/"):
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    if path == "review-pilots.html":
+        from fastapi.responses import RedirectResponse
+        return RedirectResponse("./#/reviews", status_code=302)
     candidate = ROOT / "static" / path
     if candidate.is_file() and candidate.resolve().is_relative_to((ROOT / "static").resolve()): return _static_response(request, candidate)
     return _static_response(request, ROOT / "static" / "index.html")

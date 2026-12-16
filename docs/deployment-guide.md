@@ -48,7 +48,7 @@
 | `worker` | 审计拉取、事件定位、评审、通知 | `background` profile，未经批准不启动 |
 | `watcher` | 持久化月度知识库校准 | `background` profile，未经批准不启动 |
 | `publisher` | 增量统计与 BI 发布 | 仓库使用 `statistics` profile，需双端准入 |
-| `review-pilot` | 研发文档试评 | 独立 profile，默认预览，仅按专项授权执行 |
+| `review-manager` | 研发七部门正式抽评与候选目录核对 | `managed` profile，默认关闭，启用条件见下文 |
 | 外部 MySQL | 元数据、评分、队列、游标、预算、扫描进度 | 唯一生产业务数据持久化位置 |
 | `bi_center` 内部 API | 员工、部门、业务组及月度组织归属 | 不直连其数据库、不复制组织规则 |
 | 钉钉、可选模型服务 | 元数据、审计、临时正文和评分 | 权限、出站和费用分别核验 |
@@ -64,7 +64,7 @@
 
 下列命令适用于 Linux 应用服务器的 Bash，不直接用于开发者本机 PowerShell。交互输入来自发布单；真实凭据不放命令参数或历史。
 
-下文命令以仓库 Compose 为例。内网按容器标签和发布单确认实际项目、文件与角色，所有命令使用同一组 `-p`、`-f` 参数。涉及停写、回滚或止损时，除示例中的 worker、watcher 外，须核对并停止范围内的 publisher 和独立试评进程，确认没有残留写入。仅更新 API 时，按发布单保留其他已获批角色。
+下文命令以仓库 Compose 为例。内网按容器标签和发布单确认实际项目、文件与角色，所有命令使用同一组 `-p`、`-f` 参数。涉及停写、回滚或止损时，除示例中的 worker、watcher 外，须核对并停止范围内的 publisher 和独立抽评进程，确认没有残留写入。仅更新 API 时，按发布单保留其他已获批角色。
 
 ```bash
 docker version
@@ -155,13 +155,20 @@ KG_MODEL_ALLOW_CONTENT_TRANSFER=false
 
 配置变更需重新创建 API 容器。取消例外时清空变量并重新创建容器即可，不修改宿主机 OpenSSL 或系统安全等级。例外只解决 TLS 连接，不能绕过公司上网认证或替代模型调用权限；当前内网验证结果见 [部署记录](reviews/2026-11-02-internal-deployment.md)。
 
+### 正式抽评的独立进程
+
+1. API 先按现有迁移锁创建 `kg_directory_roots`、`kg_bridge_position`、`kg_managed_review_runs`。核对 API 就绪、审计进度、元数据处理和 BI 回执。升级后观察同一时段的令牌、存储搜索、节点查询次数、接口暂缓和最老积压。保留同宿主共享限速目录与 5 QPS。
+2. 只在正式批准自动抽评和正文传输后设置 `KG_RD_MANAGED_ENABLED=true` 并启用单实例 `managed` profile。先确认数字员工身份、DeepSeek Flash Latest 授权、BI 增量推送和上传月组织快照。核对现网 `KG_RD_PILOT_MONTHLY_TOKEN_CAP` 是否仍是旧值。仅 `review-manager` 设置 `KG_RD_SAMPLE_EXECUTE=true`，在独立内存和 tmpfs 中运行。常规队列、通知、Stream、全量扫描保持关闭。
+3. 每日检查「运营设置 → 运行状态」中最近执行日、目录核对、候选数、有效分、待复核与用量，按上传月抽查历史评审和 BI 回执。已过当日计划时间时首次启动会补跑当天。未确认扣费的调用保留预留额和指纹。停止抽评时先停独立进程并关闭开关，采集和 BI 可继续，勿删除台账或重放已发送请求。具体口径见[正式抽评](rd-document-review-plan.md)。
+
 ## 六 调用预算与月度校准保护
 
 | 配置 | 基线值 | 范围 |
 | --- | ---: | --- |
 | `KG_DINGTALK_MONTHLY_LIMIT` | 800000 | 全部钉钉请求共用的月度总上限 |
-| `KG_DINGTALK_ORG_REVIEW_AT` | 400000 | 达到此计数需先核对组织剩余额度 |
-| `KG_DINGTALK_ORG_APPROVED_MONTH` | 空 | 核对钉钉组织余量后填北京时间 `YYYY-MM`，仅当月放行至总上限 |
+| `KG_DINGTALK_ORG_REVIEW_AT` | 400000 | 达到此计数在运行状态页提醒核对组织剩余额度 |
+| `KG_DINGTALK_ORG_REVIEW_REQUIRED` | false | 默认不因提醒暂停，旧环境显式开启时才要求月度复核 |
+| `KG_DINGTALK_ORG_APPROVED_MONTH` | 空 | 仅启用月度复核时填写北京时间 `YYYY-MM`，当月放行至总上限 |
 | `KG_DINGTALK_DAILY_LIMIT` | 0 | 兼容旧的总日额配置，0 时只记录统计 |
 | `KG_DINGTALK_NODES_MONTHLY_LIMIT` | 0 | 兼容旧的节点列表月额，0 时只记录统计 |
 | `KG_DINGTALK_SEARCH_DAILY_LIMIT` / `KG_DINGTALK_SEARCH_MONTHLY_LIMIT` | 0 / 0 | 兼容旧的搜索单项额度 |
@@ -172,7 +179,7 @@ KG_MODEL_ALLOW_CONTENT_TRANSFER=false
 | `KG_SCAN_MAX_ATTEMPTS` / `KG_SCAN_RETRY_SECONDS` | 3 / 900 | 每库最多 3 次尝试，失败约 15/30 分钟退避 |
 | `KG_BRIDGE_LOCATOR_MAX_ATTEMPTS` / `KG_BRIDGE_LOCATOR_RETRY_SECONDS` | 3 / 600 | 事件定位最多 3 次，失败约 10/20 分钟退避 |
 
-额度诊断按本服务发出的请求尝试计数，钉钉组织实际计量以开发者平台「资源管理」为准。发布时需明确覆盖已有部署中的旧日限和单项值。到 40 万次后返回 `dingtalk_org_review_required`，由运维在组织资源页面核对可用量及其他应用的月末预留，再写入当月放行配置并重建使用该配置的获批角色。次月自动恢复复核要求。达到总上限返回 `dingtalk_budget_exhausted`。MySQL 先原子预留，重启保留计数，计数不可用时停止外呼。
+额度诊断按本服务发出的请求尝试计数，钉钉组织实际计量以开发者平台「资源管理」为准。发布时需明确覆盖已有部署中的旧日限和单项值。仅开启月度复核时，到 40 万次后返回 `dingtalk_org_review_required`，由运维在组织资源页面核对可用量及其他应用的月末预留，再写入当月放行配置并重建使用该配置的获批角色。达到总上限返回 `dingtalk_budget_exhausted`。MySQL 先原子预留，重启保留计数，计数不可用时停止外呼。
 
 采集端对钉钉明确的月度组织超额、限流和权限/服务异常记有期限的共享暂停状态，沿用已有的宿主限速目录。日志只写范围、原因码和恢复时间。钉钉组织资源页面仍由运维核对。回滚同时恢复旧 Compose 配额配置和旧镜像，保留计数及采集断点。
 

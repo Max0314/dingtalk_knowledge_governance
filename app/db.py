@@ -506,6 +506,20 @@ class FileAuditEvent(ByteSize, Base):
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class DirectoryRoot(Base):
+    __tablename__ = "kg_directory_roots"
+    workspace_id: Mapped[str] = mapped_column(id_string(), primary_key=True)
+    node_id: Mapped[str] = mapped_column(id_string())
+    cursor: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class BridgePosition(Base):
+    """Rotating window over the existing processed, primary-key index."""
+    __tablename__ = "kg_bridge_position"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    after_id: Mapped[int] = mapped_column(Integer, default=0)
+
+
 class MetadataCompensationRun(Base):
     __tablename__ = 'metadata_compensation_runs'
     run_id: Mapped[str] = mapped_column(String(36), primary_key=True)

@@ -1,8 +1,8 @@
-"""One-shot, bounded official R&D samples. No daemon, notifications or pilot promotion."""
+"""Bounded official R&D sampling shared by the manual command and isolated scheduler."""
 import argparse
 import asyncio
 from collections import Counter, defaultdict
-from datetime import date, timedelta
+from datetime import date, timedelta, timezone
 import hashlib
 from itertools import islice
 import json
@@ -40,10 +40,11 @@ def restricted_metadata(*values):
     return excluded(*values) or any(SECRET_PATTERN.search(v) or SENSITIVE.search(v) for v in values if v)
 
 
-def candidate(doc, workspace, org, settings, month, node_scope):
+def candidate(doc, workspace, org, settings, month, node_scope, *, verified_path=None):
+    path = verified_path if verified_path is not None else getattr(doc, "path", "")
     if (not doc or doc.is_folder or doc.is_deleted or not _workspace_allowed(workspace, settings)
             or workspace.owner_department_name not in org or restricted_metadata(workspace.name, doc.name, doc.path)
-            or (not node_scope and (doc.directory_pending or not doc.path))
+            or restricted_metadata(path) or (not node_scope and (doc.directory_pending or not path))
             or local_day(doc.source_created_at)[:7] != month or not _source_time(doc.source_updated_at)
             or not (doc.uploader_key or doc.source_creator_key)
             or is_robot_uploader(settings, doc.uploader_key, doc.uploader_name, doc.source_creator_key)
@@ -51,10 +52,12 @@ def candidate(doc, workspace, org, settings, month, node_scope):
             or (doc.extension.lower() != "adoc" and not (doc.storage_dentry_id and settings.wiki_storage_space_id))
             or doc.size > settings.content_max_bytes):
         return None
-    genre = metadata_hint(doc.name, doc.path)
+    genre = metadata_hint(doc.name, path)
     dept = workspace.owner_department_name
     version = digest([_version(doc), workspace.name, dept, org[dept], doc.uploader_key, doc.source_creator_key,
                       doc.directory_pending, node_scope, genre, SAMPLE_VERSION])
+    if verified_path is not None:
+        version = digest([version, verified_path])
     return dict(node=doc.node_id, dept=dept, month=month, genre=genre, version=version)
 
 
@@ -70,7 +73,28 @@ def interleave(groups, month):
                 yield groups[dept][i]
 
 
-def select_sample(db, settings, month, node_scope=False):
+def checked_candidate(doc, workspace, org, settings, month, node_scope, chains):
+    if chains is not None:
+        path = chains.get((doc.workspace_id, doc.parent_node_id))
+        if doc.directory_pending or not path:
+            return None
+        return candidate(doc, workspace, org, settings, month, node_scope, verified_path=path)
+    return candidate(doc, workspace, org, settings, month, node_scope)
+
+
+def _may_resume(job, now):
+    if job.result_review_instance_id:
+        return False
+    if job.status == "deferred":
+        return True
+    if job.status != "sampling" or job.trigger != SAMPLE_TRIGGER:
+        return False
+    # A restart during extraction can leave a claim without a model reservation.
+    expires = job.lease_until or job.created_at + timedelta(hours=2)
+    return expires.replace(tzinfo=timezone.utc) <= now
+
+
+def select_sample(db, settings, month, node_scope=False, *, exclude_jobs=False):
     first = date.fromisoformat(month + "-01")
     end = (first + timedelta(days=32)).replace(day=1)
     org = _members(db, [month]).get(month)
@@ -109,9 +133,11 @@ def select_sample(db, settings, month, node_scope=False):
     for i in range(0, len(keys), 200):
         page = keys[i:i + 200]
         docs = {doc.node_id: doc for doc in db.scalars(select(d).where(d.node_id.in_(page)))}
+        from .directory_repair import paths
+        chains = paths(db, docs.values()) if settings.rd_managed_enabled and not node_scope else None
         for key in page:
             doc = docs.get(key)
-            item = doc and candidate(doc, spaces.get(doc.workspace_id), org, settings, month, node_scope)
+            item = doc and checked_candidate(doc, spaces.get(doc.workspace_id), org, settings, month, node_scope, chains)
             if item:
                 groups[item["dept"]].append(item)
     # Within each department the seeded order is independent of size, scores and uploader.
@@ -120,6 +146,14 @@ def select_sample(db, settings, month, node_scope=False):
         count = len(groups[dept])
         target = department_target(count, settings)
         plan[dept] = dict(eligibleMetadata=count, target=target, sampledPool=any(k not in inspected for k in pools[dept]))
+        if exclude_jobs and count:
+            job_ids = [sample_id(month, item["node"]) for item in groups[dept]]
+            now = utcnow()
+            seen = {job.job_id for job in db.scalars(select(ReviewJob).where(ReviewJob.job_id.in_(job_ids)))
+                    if not _may_resume(job, now)}
+            seen.update(db.scalars(select(RDPilotCall.sample_id).where(
+                RDPilotCall.sample_id.in_(job_ids), RDPilotCall.variant == "official")))
+            groups[dept] = [item for item, key in zip(groups[dept], job_ids) if key not in seen]
         groups[dept] = groups[dept][:MAX_CANDIDATES * (target // 10)]
     return list(interleave(groups, month)), plan
 
@@ -129,7 +163,9 @@ def frozen(db, item, settings, node_scope, *, saving=False):
     doc = db.get(Document, node, with_for_update=saving)
     ws = db.get(Workspace, doc.workspace_id, with_for_update=saving) if doc else None
     org = _members(db, [month]).get(month, {})
-    if candidate(doc, ws, org, settings, month, node_scope) != item:
+    from .directory_repair import paths
+    chains = paths(db, [doc]) if doc and settings.rd_managed_enabled and not node_scope else None
+    if not doc or checked_candidate(doc, ws, org, settings, month, node_scope, chains) != item:
         raise PilotError("candidate_changed")
     fact = db.get(BIFileFact, node)
     projection = json.loads(fact.projection_json) if fact else None
@@ -206,17 +242,39 @@ def recurring_deductions(db, month):
             for (rule, model, i), n in sorted(totals.items()) if n >= 5 and deductions[rule, model, i] * 5 >= n * 4]
 
 
+def _day_start():
+    return utcnow().astimezone(CST).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+
+
+def spent_today(db):
+    start = _day_start()
+    c = RDPilotCall
+    return int(db.scalar(select(func.sum(func.coalesce(c.total_tokens, c.reserved))).where(
+        c.created_at >= start, c.created_at < start + timedelta(days=1))) or 0)
+
+
+def unresolved(db, *, today=False):
+    stmt = select(RDPilotCall.sample_id).where(RDPilotCall.variant == "official", RDPilotCall.state != "settled")
+    if today:
+        stmt = stmt.where(RDPilotCall.created_at >= _day_start())
+    return bool(db.scalar(stmt.limit(1)))
+
+
 def reserve(db, item, settings, node_scope, job_id, reserved, version, target, fingerprint):
     if _control(db).active_batch:
         raise PilotError("other_review_running")
     batch = ledger(item["month"])
     stats = status(db, item["month"])
-    if stats["pending"]:
+    # Unknown calls retain the full reservation and the unique fingerprint.
+    # Stop the model for today, not unrelated tasks or future days.
+    if (unresolved(db, today=True) if settings.rd_managed_enabled else stats["pending"]):
         raise PilotError("batch_closed_or_unsettled")
+    if settings.rd_managed_enabled and spent_today(db) + reserved > settings.rd_managed_daily_tokens:
+        raise PilotError("daily_budget")
     progress = stats["byDepartment"].get(item["dept"], {})
     if closed(progress, target):
         raise PilotError("department_closed")
-    if progress.get("tokens", 0) + reserved > MAX_TOKENS * (target // 10):
+    if not settings.rd_managed_enabled and progress.get("tokens", 0) + reserved > MAX_TOKENS * (target // 10):
         raise PilotError("department_budget")
     if _usage(db, batch, month=True)[1] + reserved > settings.rd_pilot_monthly_token_cap:
         raise PilotError("budget_exhausted")
@@ -259,17 +317,29 @@ def settle(db, job_id, completion, code):
     call.provider_ref, call.elapsed_ms = completion.provider_ref, completion.elapsed_ms
 
 
+def sample_id(month, node):
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{SAMPLE_TRIGGER}/{month}/{node}"))
+
+
 async def process(item, settings, node_scope, client, model, version, fingerprints, target):
-    job_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{SAMPLE_TRIGGER}/{item['month']}/{item['node']}"))
+    job_id = sample_id(item["month"], item["node"])
     with SessionLocal.begin() as db:
         if _control(db).active_batch:
             raise PilotError("other_review_running")
-        if db.get(ReviewJob, job_id):
+        job = db.get(ReviewJob, job_id, with_for_update=True)
+        now = utcnow()
+        if ((job and (not settings.rd_managed_enabled or not _may_resume(job, now)))
+                or db.get(RDPilotCall, (job_id, "official", 1))):
             return "already_attempted", False, None
         doc = frozen(db, item, settings, node_scope)
         db.expunge(doc)
-        db.add(ReviewJob(job_id=job_id, node_id=doc.node_id, trigger=SAMPLE_TRIGGER, status="sampling",
-                         requested_by=f"authorized-operations/{item['month']}"))
+        if job:
+            job.status, job.error_code, job.finished_at = "sampling", "", None
+            job.lease_until = now + timedelta(hours=2)
+        else:
+            db.add(ReviewJob(job_id=job_id, node_id=doc.node_id, trigger=SAMPLE_TRIGGER, status="sampling",
+                             lease_until=now + timedelta(hours=2),
+                             requested_by=f"authorized-operations/{item['month']}"))
     completion = rated = None
     code, stop = "skipped", False
     try:
@@ -295,7 +365,7 @@ async def process(item, settings, node_scope, client, model, version, fingerprin
     except PilotError as exc:
         code = exc.code
         stop = code in {"batch_closed_or_unsettled", "other_review_running", "model_changed",
-                        "budget_exhausted", "flash_config_required"}
+                        "budget_exhausted", "daily_budget", "flash_config_required"}
     except IntegrationError as exc:
         code = exc.code
         stop = exc.status_code in {401, 429, 503} or "quota" in code or "budget" in code
@@ -322,16 +392,22 @@ async def process(item, settings, node_scope, client, model, version, fingerprin
         if completion:
             settle(db, job_id, completion, code)
         job.status = "succeeded" if job.result_review_instance_id else "failed" if stop else "skipped"
+        if (settings.rd_managed_enabled and (stop or code == "department_budget")
+                and not completion and not db.get(RDPilotCall, (job_id, "official", 1))):
+            job.status = "deferred"
         job.error_code = "" if job.result_review_instance_id else code[:64]
+        job.lease_until = None
         job.finished_at = utcnow()
     return code, stop, completion.usage.total_tokens if completion else None
 
 
-async def execute(month, *, node_scope=False, approved=None):
+async def execute(month, *, node_scope=False, approved=None, managed=False):
     settings = get_settings()
     install_change_hooks()
     with SessionLocal() as db:
-        items, plan = select_sample(db, settings, month, node_scope)
+        if managed and (not settings.rd_managed_enabled or node_scope or approved):
+            raise PilotError("managed_scope_required")
+        items, plan = select_sample(db, settings, month, node_scope, exclude_jobs=managed)
         config, version = model_config(db)
         summary = status(db, month)
         patterns = recurring_deductions(db, month)
@@ -340,15 +416,18 @@ async def execute(month, *, node_scope=False, approved=None):
     report = dict(month=month, manifest=manifest, candidates=len(items), departments=len({i["dept"] for i in items}),
                   nodeScope=node_scope, model=config.model_id, version=version, plan=plan,
                   recurringDeductions=patterns, **summary)
-    if not approved:
+    if (not approved and not managed) or (managed and not items):
         return report
-    if manifest != approved or not items:
+    if not managed and (manifest != approved or not items):
         raise PilotError("manifest_mismatch_or_empty")
     if not settings.rd_sample_execute or settings.rd_pilot_execute or not settings.bi_push_enabled:
         raise PilotError("isolated_sample_settings_required")
     settings = isolated_reader(settings)
-    if summary["pending"]:
+    if not managed and summary["pending"]:
         raise PilotError("batch_closed_or_unsettled")
+    with SessionLocal() as db:
+        if managed and unresolved(db, today=True):
+            raise PilotError("batch_closed_or_unsettled")
     results, depts, fingerprints = Counter(), set(), set()
     progress = summary["byDepartment"]
     done = {dept for dept, spec in plan.items() if closed(progress.get(dept, {}), spec["target"])}
@@ -358,16 +437,25 @@ async def execute(month, *, node_scope=False, approved=None):
         model = NeoFlowChat(config, http, input_meter=UTF8_ESTIMATE)
         await model.catalogue_row()
         client = DingtalkClient(settings)
+        invalid = checked = 0
         for item in items:
             dept = item["dept"]
             if dept in done:
                 continue
+            if managed and checked >= 28:
+                results["daily_candidates"] += 1
+                break
+            checked += 1
             target = plan[dept]["target"]
             try:
                 code, stop, used = await process(item, settings, node_scope, client, model, version, fingerprints, target)
             except PilotError as exc:
                 code, stop, used = exc.code, exc.code == "other_review_running", None
             results[code] += 1
+            invalid = invalid + 1 if used is not None and code not in {"scored", "manual_review"} else 0
+            if managed and invalid >= 3:
+                results["invalid_output_pause"] += 1
+                break
             current = progress.setdefault(dept, dict(calls=0, scored=0, tokens=0))
             if used is not None:
                 current["calls"] += 1
@@ -375,7 +463,7 @@ async def execute(month, *, node_scope=False, approved=None):
             if code == "scored":
                 depts.add(dept)
                 current["scored"] += 1
-            if closed(current, target) or code in {"department_closed", "department_budget"}:
+            if closed(current, target) or code == "department_closed" or (not managed and code == "department_budget"):
                 done.add(dept)
             if stop:
                 break

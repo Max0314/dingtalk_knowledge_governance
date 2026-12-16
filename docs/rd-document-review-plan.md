@@ -4,13 +4,13 @@
 
 按北京时间上传月和该月研发组织快照，取研发七部门确认所属的公司、部门、项目库。排除个人库、数字员工、合同、台账、敏感资料及原始附件。库名、文件名、已知目录、钉钉命中路径与正文都做排除检查。默认要求目录完整，11 月的单次目录豁免不延续。按库归属抽样，保留实际评审时间。
 
-| 每部门每月通过元数据初筛的候选数 | 目标有效篇数 | 最多候选 / 模型请求 | 部门 Token 上限 |
+| 每部门每月通过元数据初筛的候选数 | 目标有效篇数 | 每轮候选池 / 月度模型请求上限 | 部门 Token 参考线 |
 | --- | ---: | ---: | ---: |
 | 少于 100 | 10 | 28 / 14 | 48,000 |
 | 100 至 299 | 20 | 56 / 28 | 96,000 |
 | 至少 300 | 30 | 84 / 42 | 144,000 |
 
-扩档阈值可用 `KG_RD_SAMPLE_EXPAND_20`、`KG_RD_SAMPLE_EXPAND_30` 调整。共享的实际调用月预算仍生效，默认 600,000 Token。初筛按节点计数，未读取正文，不保证最后有效篇数。先按月索引范围排除数字员工，再按部门轮流选取最多 5,000 个节点做元数据检查。超过范围时 `sampledPool` 标明按已检查部分定档。各部门按稳定哈希排序，名额独立，缺样不跨部门补齐、不放宽排除条件。请求前锁定额度并核对本月台账，未结算请求阻止同批次继续。正文指纹跨节点、跨月去重，已有全文评审或新版已发出请求的相同正文都不再发给模型。
+扩档阈值可用 `KG_RD_SAMPLE_EXPAND_20`、`KG_RD_SAMPLE_EXPAND_30` 调整。共享的实际调用月预算仍生效，默认 600,000 Token。初筛按节点计数，未读取正文，不保证最后有效篇数。先按月索引范围排除数字员工，再按部门轮流选取最多 5,000 个节点做元数据检查。超过范围时 `sampledPool` 标明按已检查部分定档。各部门按稳定哈希排序，名额独立，缺样不跨部门补齐、不放宽排除条件。请求前锁定额度并核对本月台账，手动模式下未结算请求阻止同批次继续。正文指纹跨节点、跨月去重，已有全文评审或新版已发出请求的相同正文都不再发给模型。
 
 1. **文体**。先核实钉钉节点并完整取文，再在内存识别正文特征。同类词反复出现只算一种证据。优先采用至少两类独立证据且用途唯一的文体。仅一种特征时，须有相符的正文标题和文件名，且该特征独立于标题。标题冲突、文体不明、正文不完整时跳过，不另调分类模型。
 2. **适用性**。每项按能否完成文档用途判断。次要缺口得该项 75%，影响使用得 50%，缺失或矛盾不得分。测试报告无失败及复验需求、会议无待办、公告无需行动时，须同时有明确段落、无相反记录且模型确认，才可剔除对应条件项。按适用项目得分合计除以适用满分，换算为百分制。
@@ -18,6 +18,13 @@
 4. **关键问题优先**。按文体核对核心项，核心项缺失、内容矛盾、模型报告关键问题或扣分依据重复时，保留不可变 AI 实例，标记待复核。建议分不进入正式均分、有效抽样数和 BI 的分数合计，不按零分处理。其他有效结果沿用 70 分通过线。既有 RD-S1.0 记录不回算。
 
 运行 `python -m app.rd_sample --month YYYY-MM` 仅预览。报告列出各部门计划、有效篇数、待复核篇数和用量。正式执行仍须独立授权、预览摘要和一次性执行开关，沿用 NeoFlow DeepSeek Flash Latest、增量 BI 推送及关闭通知的隔离进程。该命令不注册定时任务。首次升级由现有迁移流程为请求台账补充部门、可空指纹和唯一索引，为评审实例补充指纹与范围联合索引。旧批次没有冻结部门时，仅按对应任务的库归属核算已用名额。
+
+### 自动运行安排
+
+- 独立进程默认关闭。启用后北京时间每日 02:00 检查当月，每月 1 至 3 日兼顾上月。以执行日和上传月联合去重，重启补当天，错过的其他历史月份不自动回放。每轮每个上传月最多核对 28 份候选。达到有效篇数或部门请求上限后停止该部门。正式模型使用 NeoFlow DeepSeek Flash Latest。
+- 先用同库、未删除、已确认的父节点还原到根节点，最多 12 层。缺边时按候选涉及的库轮转，核对根目录和近期已知目录，每日共 20 次业务查询，月初按两个月份平分，令牌等请求另计。分页游标跨天保留，节点、所属库、名称、类型、修改时间须一致。目录不完整或敏感则不发正文。定点补链无法保证覆盖全部历史目录。
+- 按实际调用日共享 120,000 Token、调用月共享 600,000 Token，均在发送前预留并在返回后按实际用量结算。部门参考线按已结算和未结预留量判断，最后一篇可跨过参考线，仍受共享预算约束。日额度不足时未发送任务顺延。中断且未发送的领取记录两小时后可重新领取。已发送的未知账单保留预留和指纹，当日暂停模型调用，次日可评其他文档。连续三次付费结果无效结束当前轮。采集、BI 及本地查询各自独立运行。
+- 旧试点页面下线，原链接转至历史评审。下文旧试点范围、流程、接口和参数仅供追溯。正式抽评不启用通知，不自动推广历史试点评分。
 
 ## 2026 年 11 月正式抽评
 
@@ -195,14 +202,6 @@
 - 当前阶段提供试点选样、双规则评审、人工评分入口与用量记录。连续自动接收候选以及正式评审写入 BI 属于方案后续阶段，需通过真实校准并单独启用。
 - 经授权按当前正文试评时，先对已批准文档一次批量查询钉钉最新修改时间，再在隔离容器使用 `run --current-content`。该命令按批准的文档范围直接导出正文，省去逐篇的两次远程版本对照。两套规则共用同一次提取的正文，试点结果记录来源模式与正文指纹。默认 `run` 沿用逐篇版本校验。
 
-内网发布使用已审查合并的镜像 SHA。`<MODEL>` 填 NeoFlow 当前应用模型目录返回的完整 Haiku 标识。下列 `preview` 只读本地元数据。`probe` 只用合成输入。`prepare` 与 `approve` 只写试点批次。`run` 是本批唯一会读真实正文的操作。命令使用正式 Compose 文件及项目名。
-
-```sh
-docker compose -p knowledge_governance_internal -f compose.internal.yml --profile review-pilot run --rm --no-deps review-pilot python -m app.rd_review_cli preview --limit 20
-docker compose -p knowledge_governance_internal -f compose.internal.yml --profile review-pilot run --rm --no-deps -e KG_RD_PILOT_EXECUTE=true review-pilot python -m app.rd_review_cli probe --model '<MODEL>'
-docker compose -p knowledge_governance_internal -f compose.internal.yml --profile review-pilot run --rm --no-deps review-pilot python -m app.rd_review_cli prepare --model '<MODEL>' --limit 20 --request-key '<固定批次键>'
-docker compose -p knowledge_governance_internal -f compose.internal.yml --profile review-pilot run --rm --no-deps review-pilot python -m app.rd_review_cli approve --batch '<BATCH>' --manifest '<MANIFEST>' --approval-ref '<授权编号>'
-docker compose -p knowledge_governance_internal -f compose.internal.yml --profile review-pilot run --rm --no-deps -e KG_RD_PILOT_EXECUTE=true review-pilot python -m app.rd_review_cli run --batch '<BATCH>' --manifest '<MANIFEST>'
-```
+旧 `review-pilot` Compose 角色已移除。正式运行按[部署指南](deployment-guide.md)操作。
 
 批次超出限额、模型或来源异常时，通过 `report --batch '<BATCH>'` 读取已记录状态。手动关闭用 `stop --batch '<BATCH>'`，之后需要同一批次摘要及明确授权才能接续。保留未结算用量和已产生的结果，关闭时不重新开启常规评审与通知。

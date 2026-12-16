@@ -96,12 +96,16 @@ def rubric():
 @router.post("", status_code=201, dependencies=admin_only)
 def draft(payload: Draft, request: Request, request_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=96),
           db=Depends(db_session)):
+    if not get_settings().demo_mode:
+        raise HTTPException(410, "试点评审已停用，请使用正式抽评。")
     batch = _run(service.make_draft, db, **payload.model_dump(), request_key=request_key, actor=_actor(request))
     return {"batchId": batch.id, "state": batch.state, "manifest": batch.manifest_hash}
 
 
 @router.post("/{batch_id}/approve", dependencies=admin_only)
 def approve(batch_id: str, payload: Approve, request: Request, db=Depends(db_session)):
+    if not get_settings().demo_mode:
+        raise HTTPException(410, "试点评审已停用。")
     batch = _run(service.approve, db, batch_id, payload.manifest, _actor(request), payload.approval_ref)
     return {"batchId": batch.id, "state": batch.state}
 

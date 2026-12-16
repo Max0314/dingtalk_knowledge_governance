@@ -28,7 +28,7 @@ import time
 import uuid as uuid_module
 import httpx
 
-from sqlalchemy import and_, or_, select, func
+from sqlalchemy import and_, or_, select, func, false
 from sqlalchemy.orm import Session
 
 from datetime import datetime, timedelta, timezone
@@ -302,8 +302,7 @@ def _upsert_audit_document(db: Session, settings: Settings, event: FileAuditEven
                            node: dict, path: str) -> Document | None:
     """审计事件确认后的直接建档/更新：一个事件只动一个节点，绝不整库遍历
     （2026-08-14 流程定稿，取代早期"门铃+整库确认"）。batchQuery 不返回
-    父节点——先记存储搜索给的 path、置 directory_pending，父节点关系由
-    每月 10/24 全量核对补准。"""
+    父节点。存储搜索路径只作线索，父节点关系由目录列表核实。"""
     if _metadata_event_expired(db, settings, event):
         return None
     workspace_id = node.get("workspace_id") or ""
@@ -322,6 +321,8 @@ def _upsert_audit_document(db: Session, settings: Settings, event: FileAuditEven
         _finish(db, event, 'metadata_superseded')
         return None
     elif workspace_id:
+        if doc.workspace_id != workspace_id or "移动" in (event.action_view or ""):
+            doc.parent_node_id, doc.path, doc.directory_pending = "", "", True
         doc.workspace_id = workspace_id
     for field in ("name", "category", "url"):
         if node.get(field):
@@ -735,17 +736,77 @@ def process_audit_events(db: Session, settings: Settings, *, drain_walks: bool =
         return _process_audit_events(db, settings, drain_walks=drain_walks)
 
 
+class _NodeBatcher:
+    """Coalesce concurrent lookups within a bridge tick. Return only each caller's exact IDs."""
+
+    def __init__(self, client, operator):
+        self.client, self.operator = client, operator
+        self.ids = set()
+        self.task = None
+        self.tasks = set()
+
+    async def _flush(self, ids):
+        await asyncio.sleep(min(0.85, LOCATE_TIME_BUDGET_SECONDS / 20))
+        if ids is self.ids:
+            self.task = None
+        return await self.client.batch_query_wiki_nodes(sorted(ids), self.operator)
+
+    async def query(self, wanted):
+        wanted = set(wanted)
+        if not wanted or len(wanted) > 30:
+            return []  # Do not silently discard ambiguous matches after the API's first 30.
+        if self.task is None or len(self.ids | wanted) > 30:
+            self.ids = set()
+            self.task = asyncio.create_task(self._flush(self.ids))
+            self.tasks.add(self.task)
+        self.ids.update(wanted)
+        rows = await asyncio.shield(self.task)
+        return [r for r in rows if r.get("node_id") in wanted]
+
+    async def close(self):
+        for task in self.tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+
+
+def _bridge_window(db):
+    """Take recent events and rotate through the rest even during an upstream outage."""
+    from .db import BridgePosition
+    row = db.get(BridgePosition, 1)
+    start = row.after_id if row else 0
+    e = FileAuditEvent
+    pending = select(e.id).where(e.processed == false())
+    newest = list(db.scalars(pending.order_by(e.id.desc()).limit(100)))
+    if len(newest) < 100:
+        return newest
+    older = list(db.scalars(pending.where(e.id > start, e.id < newest[-1]).order_by(e.id).limit(400)))
+    next_id = older[-1] if len(older) == 400 else 0
+    if next_id != start:
+        if not row:
+            db.add(BridgePosition(id=1, after_id=next_id))
+        else:
+            row.after_id = next_id
+    return newest + older
+
+
 def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool = True) -> dict:
     """One bridge cycle.「完成才消费」生命周期：wiki 事件唯有 locator 确认
     节点、文档入镜像、正文适配器具备定位条件才算 done；到期未确认转 dead_letter_*
     可观测死信。定位按"最久未尝试"轮转取额，最多三次并有退避；生产环境
     不触发整库巡走，目录校准交给独立月度任务。"""
     eligibility=_metadata_window(settings)
+    window = []
     if settings.metadata_only:
+        ids = _bridge_window(db)
+        if not ids:
+            return dict(events=0, wiki_events=0, matched=0, confirmed=0, walks=[], metadata_expired=0,
+                        pending_retry=0, unlocated=0, located_ungoverned=[])
+        window = [FileAuditEvent.id.in_(ids)]
         # An attempt reservation can survive a crash before terminal writeback.
         # Such rows must not remain forever excluded by the < max candidates.
         interrupted = db.scalars(select(FileAuditEvent).where(
-            FileAuditEvent.processed.is_(False), *eligibility, _remote_action_filter(),
+            FileAuditEvent.processed.is_(False), *window, *eligibility, _remote_action_filter(),
             FileAuditEvent.locate_attempts >= settings.bridge_locator_max_attempts)
             .order_by(FileAuditEvent.id).limit(100)).all()
         for event in interrupted:
@@ -754,11 +815,12 @@ def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool 
     expired_count=0
     if eligibility:
         expired=db.scalars(select(FileAuditEvent).where(FileAuditEvent.processed.is_(False),
-            ~and_(*eligibility)).order_by(FileAuditEvent.gmt_create).limit(BATCH)).all()
+            *window, ~and_(*eligibility)).order_by(FileAuditEvent.gmt_create).limit(BATCH)).all()
         for event in expired:
             _finish(db,event,'metadata_event_expired')
         expired_count=len(expired)
         db.commit()
+    eligibility.extend(window)
     events = db.scalars(select(FileAuditEvent).where(FileAuditEvent.processed.is_(False),*eligibility)
                         .order_by(FileAuditEvent.gmt_create).limit(BATCH)).all()
     summary = {"events": len(events), "wiki_events": 0, "matched": 0, "confirmed": 0, "walks": []}
@@ -769,6 +831,14 @@ def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool 
     snapshot_id = _latest_snapshot_id(db) if settings.demo_mode else ''
     queued: set[str] = set()  # 本轮事务内的巡走去重
     wiki_events: list[FileAuditEvent] = []
+    known = {}
+    if settings.metadata_only:
+        keys = {event.biz_id for event in events if event.biz_id and _is_wiki_write(event)}
+        if keys:
+            e = FileAuditEvent
+            for biz, node in db.execute(select(e.biz_id, e.matched_node_id).where(
+                    e.biz_id.in_(keys), e.match_status == "confirmed", e.matched_node_id != "").distinct()):
+                known.setdefault(biz, set()).add(node)
     for event in events:
         if _finish_pre_cutover_event(db, event, summary, cutoff_ms):
             continue
@@ -796,7 +866,11 @@ def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool 
         if kind in ("delete", "restore"):
             _handle_delete_restore(db, settings, event, kind, summary)
             continue  # 已删节点搜索拿不到，绝不进远程定位；未匹配保持 pending
-        lifecycle_node = _confirmed_lifecycle_node(db, event)
+        if settings.metadata_only:
+            nodes = known.get(event.biz_id, set())
+            lifecycle_node = next(iter(nodes)) if len(nodes) == 1 and event.match_status != "confirmed" else ""
+        else:
+            lifecycle_node = _confirmed_lifecycle_node(db, event)
         if lifecycle_node:
             event.matched_node_id = lifecycle_node
             event.match_status = "confirmed"
@@ -813,6 +887,10 @@ def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool 
     # spending another remote search slot on identity we already know.
     confirmed_biz_ids = select(FileAuditEvent.biz_id).where(
         FileAuditEvent.match_status == "confirmed", FileAuditEvent.matched_node_id != "")
+    if settings.metadata_only:
+        # The main pass already resolved the entire bounded window. Do not
+        # materialize every confirmed biz_id again for each bridge tick.
+        confirmed_biz_ids = list(known)
     lifecycle_pending = db.scalars(
         select(FileAuditEvent)
         .where(FileAuditEvent.processed.is_(False),
@@ -925,6 +1003,8 @@ def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool 
 
         locatable = [event for event in candidates if _can_locate(event)]
         attempted = []
+        node_batch = _NodeBatcher(client, operator)
+        searches = {}
 
         async def _locate_one(event: FileAuditEvent):
             # Storage search returns dentryUuids (== wiki nodeIds) plus the
@@ -935,12 +1015,29 @@ def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool 
             space_ids = None if native_doc else [settings.wiki_storage_space_id]
             dentries: list[dict] = []
             for name in names[:3]:
-                found = await client.search_dentries(name, operator, space_ids)
+                key = (name, native_doc)
+                if key not in searches:
+                    pending = searches[key] = asyncio.get_running_loop().create_future()
+                    try:
+                        found = await client.search_dentries(name, operator, space_ids)
+                        pending.set_result(found)
+                    except BaseException as exc:
+                        pending.set_exception(exc)
+                        raise
+                else:
+                    found = await asyncio.shield(searches[key])
                 dentries.extend(found)
                 if any(row.get("name") == name and row.get("dentry_uuid") for row in found):
                     break
             exact_ids = [d["dentry_uuid"] for d in dentries if d.get("name") in names and d.get("dentry_uuid")]
-            nodes = await client.batch_query_wiki_nodes(exact_ids, operator) if exact_ids else []
+            if exact_ids and (event.locate_attempts >= settings.bridge_locator_max_attempts
+                              or LOCATE_TIME_BUDGET_SECONDS < 1):
+                # Isolate a last chance from unrelated, possibly partial batch responses.
+                wanted = sorted(set(exact_ids))
+                nodes = await client.batch_query_wiki_nodes(wanted, operator) if len(wanted) <= 30 else []
+                nodes = [n for n in nodes if n.get("node_id") in wanted]
+            else:
+                nodes = await node_batch.query(exact_ids)
             return event, names, dentries, nodes
 
         async def _locate_all():
@@ -979,6 +1076,11 @@ def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool 
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+                for task in searches.values():
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*searches.values(), return_exceptions=True)
+                await node_batch.close()
 
         located, timed_out = asyncio.run(_locate_all())
         unlocated += timed_out
@@ -1065,7 +1167,7 @@ def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool 
     summary["unlocated"] = unlocated
     summary["located_ungoverned"] = sorted(located_ungoverned)[:5]
     if getattr(settings, "metadata_only", False):
-        _refresh_confirmed_metadata(db, settings, summary)
+        _refresh_confirmed_metadata(db, settings, summary, window)
 
     # 死信裁决：到期仍未完成的事件带原因归档，绝不伪装成功。窗口基准是
     # retry_started_at（重开）→ received_at；池子含批外的 confirmed-pending。
@@ -1115,13 +1217,13 @@ def _defer_budget(event, prior, exc, summary):
     return True
 
 
-def _refresh_confirmed_metadata(db, settings, summary):
+def _refresh_confirmed_metadata(db, settings, summary, window=()):
     """Node identity is not proof that this event's metadata was refreshed."""
     if _budget_is_waiting(db, settings, 'wiki.batchQuery', summary):
         return
     now = utcnow()
     rows = db.scalars(select(FileAuditEvent).where(
-        *_metadata_window(settings),
+        *window, *_metadata_window(settings),
         FileAuditEvent.processed.is_(False), FileAuditEvent.match_status == "confirmed",
         FileAuditEvent.matched_node_id != "", FileAuditEvent.metadata_applied_at.is_(None),
         _remote_action_filter(),

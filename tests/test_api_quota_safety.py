@@ -29,6 +29,59 @@ def production(**overrides):
     return Settings(_env_file=None, **{"demo_mode": False, "watch_workspaces": "*", **overrides})
 
 
+def test_default_review_line_is_advisory_but_month_limit_is_atomic(isolated):
+    settings = production(dingtalk_monthly_limit=4, dingtalk_org_review_at=2)
+    for _ in range(4):
+        api_usage.reserve_call(settings, 'storage.search')
+    with pytest.raises(IntegrationError) as error:
+        api_usage.reserve_call(settings, 'wiki.nodes')
+    assert error.value.code == 'dingtalk_budget_exhausted'
+    with isolated() as db:
+        limits = api_usage.usage_status(db, settings)['limits']
+        assert limits['effective_monthly'] == 4 and not limits['org_review_required']
+
+
+def test_token_single_flight_across_clients_and_event_loops(monkeypatch):
+    from app.dingtalk_tokens import invalidate
+    from uuid import uuid4
+    settings = production(DINGTALK_APP_KEY=uuid4().hex, DINGTALK_APP_SECRET=uuid4().hex)
+    seen = []
+    async def refresh(self):
+        seen.append(1)
+        await asyncio.sleep(.01)
+        return str(len(seen)), 7200
+    monkeypatch.setattr(DingtalkClient, "_fetch_token", refresh)
+    async def all_clients():
+        return await asyncio.gather(*(DingtalkClient(settings)._token_value() for _ in range(5)))
+    assert asyncio.run(all_clients()) == ["1"] * 5
+    assert asyncio.run(all_clients()) == ["1"] * 5
+    invalidate(settings, "1")
+    assert asyncio.run(all_clients()) == ["2"] * 5
+    invalidate(settings, "1")
+    assert asyncio.run(all_clients()) == ["2"] * 5
+    changed = settings.model_copy(update={"dingtalk_app_secret": uuid4().hex})
+    assert asyncio.run(DingtalkClient(changed)._token_value()) == "3"
+
+
+def test_token_refresh_recovers_from_service_exception(monkeypatch):
+    from uuid import uuid4
+    settings = production(DINGTALK_APP_KEY=uuid4().hex, DINGTALK_APP_SECRET=uuid4().hex)
+    calls = []
+    async def fetch(self):
+        calls.append(1)
+        if len(calls) == 1:
+            await asyncio.sleep(.01)
+            raise IntegrationError("dingtalk_token_failed","synthetic")
+        return "refreshed", 7200
+    monkeypatch.setattr(DingtalkClient, "_fetch_token", fetch)
+    async def run():
+        errors = await asyncio.gather(*(DingtalkClient(settings)._token_value() for _ in range(4)), return_exceptions=True)
+        assert all(isinstance(exc,IntegrationError) for exc in errors)
+        assert await DingtalkClient(settings)._token_value() == "refreshed"
+    asyncio.run(run())
+    assert len(calls) == 2
+
+
 def test_budget_is_atomic_shared_and_persistent(isolated):
     settings = production(dingtalk_search_daily_limit=5)
 
@@ -58,7 +111,8 @@ def test_shared_month_budget_keeps_breakdown_and_approval_expires(isolated, tmp_
             return cls.value.astimezone(tz)
 
     monkeypatch.setattr(api_usage, 'datetime', Clock)
-    settings = production(dingtalk_monthly_limit=5, dingtalk_org_review_at=3, dingtalk_rate_dir=str(tmp_path))
+    settings = production(dingtalk_monthly_limit=5, dingtalk_org_review_at=3, dingtalk_org_review_required=True,
+                          dingtalk_rate_dir=str(tmp_path))
     for interface in ('storage.search', 'storage.search', 'exclusive.fileAuditLogs'):
         api_usage.reserve_call(settings, interface)
     with pytest.raises(IntegrationError) as exc:

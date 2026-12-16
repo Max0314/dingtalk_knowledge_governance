@@ -185,6 +185,179 @@ def data(tmp_path, monkeypatch):
     engine.dispose()
 
 
+def managed_setup(data, monkeypatch):
+    from app import directory_repair, managed_reviews as manager
+    settings = sample.get_settings().model_copy(update=dict(rd_managed_enabled=True))
+    for mod in (manager, sample, directory_repair):
+        monkeypatch.setattr(mod, "SessionLocal", data)
+    for mod in (manager, sample):
+        monkeypatch.setattr(mod, "get_settings", lambda: settings)
+    return manager, settings
+
+
+def test_managed_disabled_and_no_path_exceptions(data, monkeypatch):
+    from app import managed_reviews as manager
+    with pytest.raises(sample.PilotError):
+        manager.verify(sample.get_settings())
+    manager, settings = managed_setup(data, monkeypatch)
+    for key in ("notify_enabled", "review_enabled", "rd_pilot_execute", "demo_mode", "stream_enabled"):
+        with pytest.raises(sample.PilotError):
+            manager.verify(settings.model_copy(update={key: True}))
+    with pytest.raises(sample.PilotError):
+        asyncio.run(sample.execute("2026-11", managed=True, node_scope=True))
+    assert manager.due_months(datetime(2026, 12, 31, 17, 59, tzinfo=timezone.utc), 2) == []
+    assert manager.due_months(datetime(2026, 12, 31, 18, tzinfo=timezone.utc), 2) == ["2027-01", "2026-12"]
+    assert manager.due_months(datetime(2027, 1, 3, 18, tzinfo=timezone.utc), 2) == ["2027-01"]
+
+
+def test_daily_managed_sample_reconciles_once_and_marks_bi_dirty(data, monkeypatch):
+    from app.rd_review_db import ManagedReviewRun
+    manager, settings = managed_setup(data, monkeypatch)
+    calls = []
+    class Client:
+        async def workspace_detail(self, ws, operator):
+            calls.append("root")
+            assert operator == "service"
+            return dict(workspace_id=ws, root_node_id="root")
+        async def list_nodes(self, ws, operator, parent, token, max_results):
+            calls.append("nodes")
+            assert ws == "a" and operator == "service" and parent == "root" and not token
+            return dict(parent_node_id=parent, items=[dict(node_id="a", workspace_id=ws, type="FILE",
+                        name="合成测试报告", updated_at="2026-11-04")])
+    async def complete(*args, **kw):
+        calls.append("model")
+        return response()
+    monkeypatch.setattr(manager, "DingtalkClient", lambda _: Client())
+    monkeypatch.setattr(sample.NeoFlowChat, "complete", complete)
+    for day in (15, 15, 16):
+        asyncio.run(manager.tick(datetime(2026, 11, day, tzinfo=timezone.utc)))
+    assert calls == ["root", "nodes", "model"]
+    with data() as db:
+        assert db.get(ManagedReviewRun, ("2026-11-15", "2026-11")).summary["scored"] == 1
+        assert db.get(ManagedReviewRun, ("2026-11-16", "2026-11")).state == "idle"
+        assert db.get(BIDirtyNode, "a")
+        assert db.scalars(select(ReviewInstance)).one().sample_month == "2026-11"
+        assert db.scalars(select(RDPilotCall)).one().total_tokens == 506
+        assert not db.get(Document, "a").directory_pending
+
+
+def test_path_requires_same_workspace_verified_root_and_current_ancestors(data, monkeypatch):
+    from app.db import DirectoryRoot
+    from app.directory_repair import paths
+    manager, settings = managed_setup(data, monkeypatch)
+    with data.begin() as db:
+        doc = db.get(Document, "a")
+        doc.directory_pending, doc.parent_node_id, doc.path = False, "parent", "/temporary"
+        db.add(Document(name="合成目录", workspace_id="a", node_id="parent", is_folder=True, parent_node_id="root"))
+        db.flush()
+        assert paths(db, [doc]) == {}
+        db.add(DirectoryRoot(workspace_id="a", node_id="root"))
+        db.flush()
+        assert paths(db, [doc]) == {("a","parent"): "/合成目录"}
+        items, _ = sample.select_sample(db, settings, "2026-11")
+        assert len(items) == 1
+        parent = db.get(Document, "parent")
+        parent.name = "内部机密"
+        db.flush()
+        assert not sample.select_sample(db, settings, "2026-11")[0]
+        with pytest.raises(sample.PilotError, match="candidate_changed"):
+            sample.frozen(db, items[0], settings, False)
+        parent.parent_node_id = "parent"
+        db.flush()
+        assert paths(db,[doc]) == {}
+        parent.workspace_id, parent.parent_node_id = "b", "root"
+        db.flush()
+        assert paths(db, [doc]) == {}
+
+
+def test_only_abandoned_unsent_jobs_can_resume(data, monkeypatch):
+    from datetime import timedelta
+    _, settings = managed_setup(data, monkeypatch)
+    job_id = sample.sample_id("2026-11", "a")
+    with data.begin() as db:
+        def candidates():
+            db.flush()
+            return sample.select_sample(db, settings, "2026-11", node_scope=True, exclude_jobs=True)[0]
+        job = ReviewJob(job_id=job_id, node_id="a", trigger=sample.SAMPLE_TRIGGER, status="sampling",
+                        lease_until=utcnow() + timedelta(hours=1))
+        db.add(job)
+        assert not candidates()
+        job.lease_until = utcnow() - timedelta(hours=1)
+        assert len(candidates()) == 1
+        db.add(RDPilotCall(batch_id="rd-sample-2026-11", sample_id=job_id, variant="official",
+                           attempt=1, state="sent", reserved=4000))
+        assert not candidates()
+
+
+def test_managed_daily_budget_defers_before_send_and_resumes(data, monkeypatch):
+    from app.db import DirectoryRoot
+    manager, settings = managed_setup(data, monkeypatch)
+    with data.begin() as db:
+        doc = db.get(Document, "a")
+        doc.directory_pending, doc.parent_node_id = False, "root"
+        db.add(DirectoryRoot(workspace_id="a", node_id="root"))
+    async def complete(*args, **kw):
+        return response()
+    monkeypatch.setattr(sample.NeoFlowChat, "complete", complete)
+    monkeypatch.setattr(sample, "spent_today", lambda db: settings.rd_managed_daily_tokens-1)
+    report = asyncio.run(sample.execute("2026-11", managed=True))
+    assert report["outcomes"]["daily_budget"] == 1 and report["calls"] == 0
+    with data() as db:
+        assert db.scalars(select(ReviewJob)).one().status == "deferred"
+    monkeypatch.setattr(sample, "spent_today", lambda db: 0)
+    assert asyncio.run(sample.execute("2026-11", managed=True))["scored"] == 1
+    assert asyncio.run(sample.execute("2026-11", managed=True))["calls"] == 1
+
+
+def test_directory_cursor_resume_and_mismatch_never_builds_links(data, monkeypatch):
+    from app.directory_repair import reconcile
+    manager, settings = managed_setup(data, monkeypatch)
+    class Client:
+        async def workspace_detail(self, ws, operator):
+            return dict(workspace_id=ws, root_node_id="root")
+        async def list_nodes(self, ws, operator, parent, token, max_results):
+            return dict(parent_node_id=parent, next_token="next", items=[
+                dict(node_id="a", workspace_id="b", name="合成测试报告", updated_at="2026-11-04", type="FILE"),
+                dict(node_id="a", workspace_id=ws, name="合成测试报告", updated_at="old", type="FILE")])
+    items = [dict(node="a")]
+    assert asyncio.run(reconcile(items, settings, Client(), 1)) == dict(calls=1, repaired=0)
+    assert asyncio.run(reconcile(items, settings, Client(), 1)) == dict(calls=1, repaired=0)
+    with data() as db:
+        assert db.get(Document, "a").directory_pending
+    class Resume(Client):
+        async def list_nodes(self, ws, operator, parent, token, max_results):
+            assert token == "next"
+            return dict(parent_node_id=parent, items=[dict(node_id="a", workspace_id=ws,
+                        name="合成测试报告", updated_at="2026-11-04", type="FILE")])
+    assert asyncio.run(reconcile(items, settings, Resume(), 1)) == dict(calls=1, repaired=1)
+
+
+def test_folder_edge_repaired_after_four_pages_without_a_tree_walk(data, monkeypatch):
+    from app.db import DirectoryRoot
+    from app.directory_repair import reconcile, paths
+    _, settings = managed_setup(data, monkeypatch)
+    with data.begin() as db:
+        doc = db.get(Document, "a")
+        doc.directory_pending, doc.parent_node_id = False, "p"
+        db.add(DirectoryRoot(workspace_id="a", node_id="root"))
+        db.add(Document(node_id="p", workspace_id="a", name="合成目录", is_folder=True,
+                        directory_pending=True, source_updated_at="2026-11-04"))
+    tokens = []
+    class Client:
+        async def list_nodes(self, ws, operator, parent, token, max_results):
+            assert ws == "a" and parent == "root"
+            tokens.append(token)
+            if token != "3":
+                return dict(parent_node_id=parent, next_token=str(len(tokens)), items=[])
+            return dict(parent_node_id=parent, items=[dict(node_id="p", workspace_id=ws,
+                        name="合成目录", updated_at="2026-11-04", type="FOLDER")])
+    for _ in range(4):
+        asyncio.run(reconcile([dict(node="a")], settings, Client(), 1))
+    assert tokens == ["", "1", "2", "3"]
+    with data() as db:
+        assert paths(db, [db.get(Document, "a")]) == {("a", "p"): "/合成目录"}
+
+
 def run(manifest=None):
     return asyncio.run(sample.execute("2026-11", node_scope=True, approved=manifest))
 

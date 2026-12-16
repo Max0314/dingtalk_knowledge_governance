@@ -27,7 +27,7 @@ def scan_budget(month: str):
 
 
 def monthly_budget(settings, now):
-    if settings.dingtalk_org_approved_month == now.strftime('%Y-%m'):
+    if not settings.dingtalk_org_review_required or settings.dingtalk_org_approved_month == now.strftime('%Y-%m'):
         return settings.dingtalk_monthly_limit
     return min(settings.dingtalk_monthly_limit, settings.dingtalk_org_review_at)
 
@@ -139,6 +139,7 @@ def usage_status(db, settings: Settings) -> dict:
             "limits": {"daily": settings.dingtalk_daily_limit, "monthly": settings.dingtalk_monthly_limit,
                        "effective_monthly": effective, "org_review_at": settings.dingtalk_org_review_at,
                        "org_approved_month": settings.dingtalk_org_approved_month,
+                       "org_review_required": settings.dingtalk_org_review_required,
                        "nodes_monthly": settings.dingtalk_nodes_monthly_limit,
                        "search_daily": settings.dingtalk_search_daily_limit,
                        "search_monthly": settings.dingtalk_search_monthly_limit,

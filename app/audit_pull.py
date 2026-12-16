@@ -142,7 +142,10 @@ def _ingest(db: Session, rows: list[dict], *, include_reads: bool = True, retain
             workspace_name=str(row.get("workSpaceName") or "")[:255],
             ip_address=str(row.get("ipAddress") or "")[:64], platform=str(row.get("platformView") or "")[:32],
         )
-        if retain_metadata and int(time.time()*1000)-24*3600*1000 <= gmt <= int(time.time()*1000)+300000:
+        if retain_metadata and "知识库" not in action_view and module != "团队空间":
+            # Keep the audit record without adding non-wiki traffic to the locator queue.
+            event.processed, event.resolution = True, "not_wiki"
+        elif retain_metadata and int(time.time()*1000)-24*3600*1000 <= gmt <= int(time.time()*1000)+300000:
             # Persist eligibility once. Waiting for quota must not age an
             # already accepted event out of the collection queue.
             event.retry_started_at = utcnow()

@@ -50,17 +50,21 @@ test('parallel diagnostic probes retain both results and independent busy button
     const fields={};const row={querySelector:k=>fields[k]||(fields[k]={textContent:'',className:''})};
     buttons[target]={dataset:{probe:target},disabled:false,closest:()=>row,row}
   }
-  const boxes=new Map(['connectivity','usage','sync','notifications','performance'].map(name=>['diagnostic-'+name,{
+  const toggles={};
+  const boxes=new Map(['summary','connectivity','usage','sync','performance'].map(name=>['diagnostic-'+name,{
+    parentElement:{open:true,addEventListener:(_,cb)=>toggles[name]=cb},
     innerHTML:'',querySelectorAll:()=>name==='connectivity'?Object.values(buttons):[]} ]));
   const payloads={connectivity:{items:[{target:'dingtalk',status:'configured'},{target:'bi_center',status:'configured'}]},
     'api-usage':{limits:{},switches:{},items:[]},'sync-runs':{items:[]},notifications:{items:[]},performance:{items:[],refreshes:[]}};
-  const context=vm.createContext({navAbort:{},shell(){},esc:String,nf:String,aborted:()=>false,ensureCurrentNav(){},toast(){},
+  const context=vm.createContext({navAbort:{},shell(){},operationsNav:()=>'',operationsSummary:()=>'',esc:String,nf:String,aborted:()=>false,ensureCurrentNav(){},toast(){},
     document:{getElementById:id=>boxes.get(id)},api:async(url,options)=>{
       if(options?.method==='POST')return new Promise(resolve=>pending[url.split('/').pop()]=resolve);
       return payloads[url.split('/').pop().split('?')[0]]
     }});
   vm.runInContext(source.slice(source.indexOf('function diagnosticItems'),source.indexOf('/* ---- 评分规则配置')),context);
   await vm.runInContext('diagnostics()',context);
+  assert.equal(buttons.dingtalk.onclick,undefined);
+  toggles.connectivity();await new Promise(resolve=>setImmediate(resolve));
   const a=buttons.dingtalk.onclick(),b=buttons.bi_center.onclick();
   pending.dingtalk({status:'healthy',message:'first result'});await a;
   assert.equal(buttons.dingtalk.row.querySelector('.message').textContent,'first result');

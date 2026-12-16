@@ -7,7 +7,7 @@ import json
 from datetime import date, timedelta
 
 from fastapi import HTTPException
-from sqlalchemy import Integer, and_, case, cast, exists, func, literal, literal_column, or_, select, union_all
+from sqlalchemy import Integer, and_, case, cast, exists, false, func, literal, literal_column, or_, select, true, union_all
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased
 
@@ -108,8 +108,11 @@ def _org_match(event_month, source, source_kind, employee, department, group):
     return and_(matched, ~robot)
 
 
-def _parent_paths(db, snapshot, seeds):
+def _parent_paths(db, snapshot, seeds, *, require_root=False):
     """Hydrate only the returned page and its ancestors. Missing ancestors stay unknown."""
+    from .db import DirectoryRoot
+    roots = {(r.workspace_id, r.node_id) for r in db.scalars(
+        select(DirectoryRoot).where(DirectoryRoot.workspace_id.in_({w for w, _ in seeds})))} if seeds else set()
     found = {}
     frontier = {key for key in seeds if key[1]}
     for _ in range(12):
@@ -123,7 +126,7 @@ def _parent_paths(db, snapshot, seeds):
             if (ws, node) in frontier:
                 found[ws, node] = (parent, name)
         remaining = frontier - found.keys()
-        if remaining:
+        if remaining and not require_root and snapshot:
             rows = db.execute(select(HistoricalFileNode.workspace_id, HistoricalFileNode.node_id, HistoricalFileNode.parent_node_id,
                                      HistoricalFileNode.name).where(HistoricalFileNode.snapshot_id == snapshot,
                          HistoricalFileNode.node_type == "folder", HistoricalFileNode.node_id.in_({node for _, node in remaining})))
@@ -136,14 +139,15 @@ def _parent_paths(db, snapshot, seeds):
     for ws, node in seeds:
         chain, visited = [], set()
         current = node
-        while current and current not in visited:
+        while current and current not in visited and (ws, current) not in roots:
             visited.add(current)
             if (ws, current) not in found:
                 break
             parent, name = found[ws, current]
             chain.append({"node_id": current, "name": name})
             current = parent
-        paths[ws, node] = list(reversed(chain)) if not current else None
+        complete = (ws, current) in roots or (not current and not require_root)
+        paths[ws, node] = list(reversed(chain)) if complete else None
     return paths
 
 
@@ -177,9 +181,13 @@ def search(db, *, query, kind, workspace_id, folder, year, month, day, date_from
         .outerjoin(Document, Document.node_id == HistoricalFileNode.node_id)\
         .where(HistoricalFileNode.snapshot_id == snapshot, HistoricalFileNode.id == first_snapshot_row,
                or_(Document.node_id.is_(None), Document.is_deleted.is_(False)))
+    # IS FALSE/TRUE prevents MySQL from using both equality columns of the
+    # chronological index. A scalar probe also avoids materialising the entire
+    # baseline twice (once per kind) before returning the first page.
+    baseline_id = (select(baseline_node.id).where(baseline_node.snapshot_id == snapshot,
+                   baseline_node.node_id == Document.node_id).limit(1).scalar_subquery())
     live = select(Document.node_id, Document.source_created_at.label("created_at"), Document.workspace_id,
-                  literal("live").label("origin")).where(Document.is_deleted.is_(False),
-                  ~exists(select(1).where(baseline_node.snapshot_id == snapshot, baseline_node.node_id == Document.node_id)))
+                  literal("live").label("origin")).where(Document.is_deleted == false(), baseline_id.is_(None))
     arms = []
     for origin, stmt, model, title, creator, identity_kind in (
         ("baseline", base, HistoricalFileNode, baseline_title, HistoricalFileNode.creator_user_id, base_kind),
@@ -217,8 +225,11 @@ def search(db, *, query, kind, workspace_id, folder, year, month, day, date_from
         direction = lambda column: column.asc() if previous else column.desc()
         for node_type in (("file", "folder") if kind == "all" else (kind,)):
             type_filter = (HistoricalFileNode.node_type == node_type if origin == "baseline"
-                           else Document.is_folder.is_(node_type == "folder"))
+                           else Document.is_folder == (true() if node_type == "folder" else false()))
             page = stmt.where(type_filter).order_by(direction(created), direction(node_id), direction(ws_id)).limit(limit + 1)
+            if not workspace_id:
+                index = "ix_hfn_file_page_cover" if origin == "baseline" else "ix_documents_current_cover"
+                page = page.with_hint(model, f"FORCE INDEX ({index})", dialect_name="mysql")
             arms.append(page.subquery())
     merged = union_all(*(select(arm) for arm in arms)).subquery()
     try:

@@ -39,12 +39,18 @@ class _HostTLSAsyncTransport(httpx.AsyncBaseTransport):
             await self.compatible.aclose()
 
 
+def _interface(path):
+    if path.startswith('/v2.0/wiki/workspaces/'):
+        return 'wiki.workspaceDetail'
+    return PAUSE_INTERFACES.get(path, 'other')
+
+
 def outbound_client(settings: Settings, *, timeout: float = 5.0,
                     follow_redirects: bool = False) -> httpx.AsyncClient:
     async def pace(request):
         if request.url.host in DINGTALK_HOSTS:
             from .dingtalk_rate import acquire, guard_upstream
-            interface = PAUSE_INTERFACES.get(request.url.path)
+            interface = _interface(request.url.path)
             guard_upstream(settings, interface)
             await acquire(settings)
             guard_upstream(settings, interface)
@@ -63,7 +69,13 @@ def outbound_client(settings: Settings, *, timeout: float = 5.0,
             payload = response.json()
         except ValueError:
             payload = None
-        block = upstream_block(response, payload if isinstance(payload, dict) else {}, PAUSE_INTERFACES.get(url.path))
+        payload = payload if isinstance(payload, dict) else {}
+        provider = str(payload.get('code') or payload.get('errcode') or '').lower()
+        if response.status_code == 401 or provider in ('invalidaccesstoken', 'invalidtoken', '40014', '42001'):
+            from .dingtalk_tokens import invalidate
+            invalidate(settings, response.request.headers.get('x-acs-dingtalk-access-token')
+                       or url.params.get('access_token'))
+        block = upstream_block(response, payload, _interface(url.path))
         if not block:
             return
         scope, code, seconds = block
@@ -76,7 +88,7 @@ def outbound_client(settings: Settings, *, timeout: float = 5.0,
             until = datetime.now(timezone.utc) + timedelta(seconds=delay)
         remember_upstream_wait(settings, scope, code, until)
         logger.warning('DingTalk pause scope=%s code=%s until=%s', scope or 'all', code, until.isoformat())
-        guard_upstream(settings, PAUSE_INTERFACES.get(url.path))
+        guard_upstream(settings, _interface(url.path))
 
     options = {"timeout": timeout, "follow_redirects": follow_redirects,
                "event_hooks": {"request": [pace], "response": [remember_block]}}

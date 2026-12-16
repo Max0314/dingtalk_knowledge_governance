@@ -66,9 +66,8 @@ def upstream_block(response, body, interface):
         return None, 'dingtalk_org_month_exhausted', None
     if (status == 429 or provider in LEGACY_RATE_CODES
             or any(word in provider for word in ('throttl', 'toomanyrequests', 'qpslimit', 'frequencylimit', 'ratelimit'))):
-        # A generic HTTP 429 can be application-wide. A documented API QPS
-        # error can be isolated when the affected interface is known.
-        return interface if status != 429 else None, 'dingtalk_rate_limited', 60
+        # Only an explicit organization-wide monthly refusal affects all routes.
+        return interface or 'other', 'dingtalk_rate_limited', 60
     if interface and (status == 401 or (status == 403 and str(body.get('code', '')) in PERMISSION_CODES)):
         return interface, 'dingtalk_upstream_permission_wait', 900
     if interface and status in (408, 425, 500, 502, 503, 504):

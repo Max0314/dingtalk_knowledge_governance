@@ -172,6 +172,8 @@ async def _watch_paged(db, settings, workspace_id, space, mode, client, resume_r
                 from datetime import datetime
                 progress = ScanProgress(run_id=run_id, workspace_id=workspace_id, seeding=seeding,
                                         cycle_month=scan_month.get() or datetime.now(CST).strftime('%Y-%m'))
+                from .db import DirectoryRoot
+                db.merge(DirectoryRoot(workspace_id=workspace_id, node_id=raw['root_node_id']))
                 db.add_all([progress, ScanDirectory(run_id=run_id, parent_id=raw['root_node_id'])])
                 db.commit()
             started = run.collection_started_at

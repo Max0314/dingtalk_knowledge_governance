@@ -72,7 +72,7 @@ def test_http_hook_paces_exact_dingtalk_hosts_and_redirects_only(monkeypatch,tmp
 
 
 @pytest.mark.parametrize(('status', 'body', 'code', 'is_global'), [
-    (429, {}, 'dingtalk_rate_limited', True),
+    (429, {}, 'dingtalk_rate_limited', False),
     (403, {'code': 'Forbidden.AccessDenied.QpsLimitForAppkeyAndApi'}, 'dingtalk_rate_limited', False),
     (403, {'code': 'Forbidden.UserPermissionDenied'}, 'dingtalk_upstream_permission_wait', False),
     (503, {}, 'dingtalk_upstream_unavailable', False),

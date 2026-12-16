@@ -93,10 +93,10 @@ async function refreshRuntimeStatus(){
       pill.textContent=`已登记 ${nf(d.registered_workspaces)} 库`;
       pill.title=`本轮同步：成功 ${nf(d.scan.succeeded)} / 共 ${nf(d.scan.total)} 库，未完成 ${nf(d.scan.remaining)} 库（失败 ${nf(d.scan.failed)} 库）；登记不代表已同步完成。点击刷新。`;
       if(notice){
-        const statuses=[d.audit_through?`已采集至 ${beijingTime(d.audit_through).slice(0,-3)}`:`增量采集${d.audit_enabled?'运行中':'已暂停'}`];
+        const statuses=[!d.audit_enabled?'增量采集已暂停':d.audit_through?`审计日志已读至 ${beijingTime(d.audit_through).slice(0,-3)}`:'增量采集等待首轮'];
         if(d.bi_updated_at)statuses.push(`BI 更新于 ${beijingTime(d.bi_updated_at).slice(0,-3)}`);
         else if(d.bi_enabled)statuses.push('BI 等待首批更新');
-        statuses.push(`AI 自动评审${d.review_enabled?'运行中':'已暂停'}`,`通知${d.notify_enabled?'运行中':'已暂停'}`);
+        statuses.push(d.managed_configured?'正式抽评已配置':`AI 自动评审${d.review_enabled?'运行中':'已暂停'}`,`通知${d.notify_enabled?'运行中':'已暂停'}`);
         notice.hidden=false;notice.textContent=statuses.join('  ·  ');
       }
     }catch(e){if(state.loginRedirecting)return;pill.textContent='知识库状态暂不可用';pill.title='点击重试';
@@ -203,31 +203,7 @@ async function loadDeptOptions(sel){try{
   el.value=cur
 }catch(e){}}
 
-async function reviews(state_={verdict:'',query:'',dept:'',up:'',month:'',offset:0}){const controller=navAbort;const qs=new URLSearchParams({verdict:state_.verdict,query:state_.query,department:state_.dept||'',uploader:state_.up||'',month:state_.month||'',offset:state_.offset,limit:50});
-  const d=await api('/api/v1/reviews?'+qs);
-  ensureCurrentNav(controller);
-  shell('评审记录','全部 AI 评审实例；实例不可变，重评产生新记录。分数按文档文体所属的约束档位评定。',`
-  <section class="card"><div class="card-head"><div class="controls" style="flex-wrap:wrap;gap:8px">
-    <select class="input" id="rv-verdict"><option value="">全部结论</option><option value="pass" ${state_.verdict==='pass'?'selected':''}>通过</option><option value="return" ${state_.verdict==='return'?'selected':''}>待改进</option><option value="manual_review" ${state_.verdict==='manual_review'?'selected':''}>待复核</option></select>
-    <select class="input" id="rv-dept" title="知识库归属部门"><option value="">全部部门</option>${state_.dept?`<option value="${esc(state_.dept)}" selected>${esc(state_.dept)}</option>`:''}</select>
-    <input class="input" type="month" id="rv-month" title="文档入库月份" value="${esc(state_.month||'')}">
-    <input class="input" id="rv-up" placeholder="上传人" value="${esc(state_.up||'')}" style="width:100px">
-    <input class="input" id="rv-q" placeholder="按文档名搜索" value="${esc(state_.query)}"><button class="secondary" id="rv-btn">查询</button></div>
-    <span class="hint">共 ${nf(d.total)} 条</span></div>
-  ${d.items.length?`<div class="table-wrap"><table class="data-table"><thead><tr><th>文档</th><th>上传人 / 部门</th><th>文体</th><th class="num">AI评分</th><th>结论</th><th>范围</th><th>触发</th><th>时间</th></tr></thead><tbody>
-    ${d.items.map(x=>`<tr class="rowlink" data-doc="${esc(x.node_id)}"><td><b>${esc(x.document_name)}</b><br><small>入库 ${esc(x.upload_month||(x.document_created_at||'').slice(0,7))} · ${esc(x.review_instance_id.slice(0,8))}</small></td><td>${fmt(x.uploader_name)}<br><small>${fmt(x.department_name)}</small></td><td>${x.genre?`<span class="chip">${esc(x.genre)}</span><br><small style="color:#9ca3af" title="${esc(tierText(x.tier))}">${esc(x.tier||'')} 档</small>`:'—'}</td><td class="num score ${x.ai_score!=null?scoreClass(x.ai_score):''}">${esc(x.ai_score??'—')}</td><td><span class="badge ${esc(x.verdict)}">${esc(verdictText(x.verdict))}</span></td><td>${x.review_scope==='full_content'?'完整正文':'历史元数据初检（已停用）'}</td><td>${esc(triggerText(x.trigger))}</td><td><small>${esc((x.created_at||'').replace('T',' ').slice(0,16))}</small></td></tr>`).join('')}
-  </tbody></table></div>
-  <div class="controls section-gap"><span class="hint">第 ${Math.floor(d.offset/50)+1} / ${Math.max(1,Math.ceil(d.total/50))} 页</span><button class="secondary" id="rv-prev" ${d.offset<=0?'disabled':''}>上一页</button><button class="secondary" id="rv-next" ${d.offset+50>=d.total?'disabled':''}>下一页</button></div>`
-  :'<div class="empty">暂无评审记录。白名单内的审计事件确认正文后，或详情页人工重评时产生。</div>'}
-  </section>`);
-  bindDocRows();
-  loadDeptOptions('#rv-dept').then(()=>{const el=document.querySelector('#rv-dept');if(el)el.value=state_.dept||''});
-  document.querySelector('#rv-btn').onclick=()=>reviews({verdict:document.querySelector('#rv-verdict').value,query:document.querySelector('#rv-q').value,dept:document.querySelector('#rv-dept').value,up:document.querySelector('#rv-up').value.trim(),month:document.querySelector('#rv-month').value,offset:0});
-  document.querySelectorAll('#rv-verdict,#rv-dept,#rv-month').forEach(s=>s.onchange=()=>document.querySelector('#rv-btn').click());
-  document.querySelector('#rv-up').onkeydown=e=>{if(e.key==='Enter')document.querySelector('#rv-btn').click()};
-  const pv=document.querySelector('#rv-prev'),nx=document.querySelector('#rv-next');
-  if(pv)pv.onclick=()=>reviews({...state_,offset:Math.max(0,state_.offset-50)});
-  if(nx)nx.onclick=()=>reviews({...state_,offset:state_.offset+50})}
+async function reviews(options){return showRegister('reviews',options)}
 
 async function documentDetail(id){const controller=navAbort;const d=await api('/api/v1/documents/'+encodeURIComponent(id));const r=d.latest_review;
   const allDims=r?r.dimensions:{};const model=allDims.model;const ruleDims=Object.entries(allDims).filter(([k])=>k!=='model').map(([,v])=>v);
@@ -254,52 +230,7 @@ async function documentDetail(id){const controller=navAbort;const d=await api('/
   document.querySelector('#back').onclick=()=>goBack('documents');
   document.querySelector('#rerun').onclick=async()=>{const j=await api('/api/v1/documents/'+id+'/reviews',{method:'POST',body:JSON.stringify({trigger:'manual_rerun'})});toast('已提交评审任务 '+j.job_id.slice(0,8))}}
 
-async function workspaces(){
-  const controller=navAbort;
-  state.wsReg=state.wsReg||{query:'',level:'',department:'',creator:'',admin:'',offset:0};const p=state.wsReg;
-  const qs=new URLSearchParams({query:p.query,level:p.level==='其他'?'':p.level,department:p.department,creator:p.creator,admin:p.admin,offset:p.offset,limit:50});
-  if(p.level==='其他')qs.set('level','其他');
-  const reg=await api('/api/v1/workspaces?'+qs);
-  const s=reg.summary||{visible_workspaces:reg.total,scanned:'—',empty:'—',excluded:'—'},org=reg.org_context||{};
-  const facet=Object.fromEntries((reg.levels||[]).map(l=>[l.level,l.count]));
-  const tabs=[['','全部'],['C','C-公司级'],['D','D-部门级'],['P','P-项目级'],['I','I-个人级'],['其他','其他']];
-  ensureCurrentNav(controller);
-  shell('知识库管理','公司知识库注册表：等级分类、搜索、筛选与分页；点击行查看月度分布与治理配置。',`
-  <div class="grid metrics">
-    ${statCard('注册知识库',reg.total_all??reg.total,`全公司约 ${org.org_total_knowledge_bases||'—'} 库`)}
-    ${statCard('已扫描',s.scanned,'基线或实时同步有数据')}
-    ${statCard('空库',s.empty,'探测确认无文件')}
-    ${statCard('已排除',s.excluded,'不计入指标')}
-  </div>
-  <section class="card section-gap"><div class="card-head"><h2>知识库清单（${nf(reg.total)}）</h2><span class="hint">${esc(org.note||'')}</span></div>
-  <div class="controls" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
-    ${tabs.map(([v,l])=>`<button class="${p.level===v?'primary':'secondary'}" data-level="${esc(v)}">${l}${v&&facet[v]!==undefined?` (${facet[v]})`:''}</button>`).join('')}
-  </div>
-  <div class="controls" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
-    <input class="input" id="wsq" placeholder="按名称搜索" value="${esc(p.query)}" style="flex:2;min-width:150px">
-    <input class="input" id="wsdept" placeholder="部门" value="${esc(p.department)}" style="flex:1;min-width:100px">
-    <input class="input" id="wsadmin" placeholder="管理员" value="${esc(p.admin)}" style="flex:1;min-width:100px">
-    <button class="primary" id="wsgo">查询</button><button class="secondary" id="wsreset">重置</button>
-  </div>
-  <div class="table-wrap"><table class="data-table"><thead><tr><th>知识库</th><th>等级</th><th class="num">文档数</th><th>创建人</th><th>管理员</th><th>归属部门</th></tr></thead><tbody>
-    ${reg.items.map(i=>`<tr class="rowlink" data-ws="${esc(i.workspace_id)}"><td><b>${esc(i.name)}</b><br><small>${esc(i.workspace_id)}</small></td><td><span class="chip">${esc(i.level_label)}</span></td><td class="num">${i.document_count?nf(i.document_count):'—'}</td><td>${esc(i.creator||'—')}</td><td>${esc((i.administrators||[]).slice(0,3).join('、')||'—')}${(i.administrators||[]).length>3?` 等${i.administrators.length}人`:''}</td><td>${esc(i.department_name||'—')}</td></tr>`).join('')||'<tr><td colspan="6"><div class="empty">无匹配结果</div></td></tr>'}
-  </tbody></table></div>
-  <div class="controls" style="justify-content:space-between;margin-top:8px"><span class="hint">第 ${reg.total?p.offset+1:0}-${Math.min(p.offset+50,reg.total)} 条 / 共 ${reg.total} 条</span><span><button class="secondary" id="wsprev" ${p.offset<=0?'disabled':''}>上一页</button><button class="secondary" id="wsnext" ${p.offset+50>=reg.total?'disabled':''} style="margin-left:8px">下一页</button></span></div>
-  </section>
-  `);
-  document.querySelectorAll('[data-level]').forEach(x=>x.onclick=()=>{p.level=x.dataset.level;p.offset=0;workspaces()});
-  document.querySelector('#wsgo').onclick=()=>{p.query=document.querySelector('#wsq').value.trim();p.department=document.querySelector('#wsdept').value.trim();p.creator='';p.admin=document.querySelector('#wsadmin').value.trim();p.offset=0;workspaces()};
-  document.querySelector('#wsq').onkeydown=e=>{if(e.key==='Enter')document.querySelector('#wsgo').click()};
-  document.querySelector('#wsreset').onclick=()=>{state.wsReg={query:'',level:'',department:'',creator:'',admin:'',offset:0};workspaces()};
-  document.querySelector('#wsprev').onclick=()=>{p.offset=Math.max(0,p.offset-50);workspaces()};
-  document.querySelector('#wsnext').onclick=()=>{p.offset=p.offset+50;workspaces()};
-  document.querySelectorAll('[data-ws]').forEach(x=>x.onclick=()=>goWs(x.dataset.ws))}
-
-
-/* 目录分布逐层下钻。原先把全库所有目录连同各级子目录压成一张按文件数排序
-   的平表，Top 100 截断，既看不出层级也退不回上一级；"共 N 个目录"显示的
-   还是本页条数。现在一次只列当前层的子目录，面包屑与"返回上一级"回退，
-   每个目录同时给出含子目录的总数和直属文件数。 */
+async function workspaces(options){return showRegister('workspaces',options)}
 function renderFolderPanel(){const st=state.fold,card=document.querySelector('#folderCard');
   if(!card)return;
   if(!st||!st.data){card.innerHTML='<div class="empty">该知识库在当前快照中没有目录数据。</div>';return}
@@ -309,7 +240,7 @@ function renderFolderPanel(){const st=state.fold,card=document.querySelector('#f
   const rows=fd.items.map(f=>`<tr class="rowlink" data-fdrill="${esc(f.node_id)}"><td><b>${esc(f.name)}</b>${f.subfolders?` <small style="color:#9ca3af">${f.subfolders} 个子目录 ›</small>`:''}<br><small>${esc(f.node_id)}</small></td><td class="num"><b>${nf(f.total_files)}</b></td><td class="num">${f.direct_files?nf(f.direct_files):'—'}</td><td><small>${esc(f.earliest||'—')} ~ ${esc(f.latest||'—')}</small></td></tr>`).join('')
     ||`<tr><td colspan="4"><div class="empty">该目录下没有子目录${fd.direct_files?`，仅有 ${nf(fd.direct_files)} 个文件`:''}。</div></td></tr>`;
   const capped=fd.omitted?`本层共 ${nf(fd.children_at_level)} 个子目录，按文件数展示前 ${nf(fd.items.length)} 个，还有 ${nf(fd.omitted)} 个未列出，可通过文档检索继续定位。`:'';
-  card.innerHTML=`<div class="card-head"><h2>目录分布（全库共 ${nf(fd.total_folders)} 个目录）</h2><span class="hint">${esc(fd.note||'点击目录逐层下钻，面包屑或“返回上一级”回退')}</span></div>
+  card.innerHTML=`<div class="card-head"><h2>历史快照目录（共 ${nf(fd.total_folders)} 个目录）</h2><span class="hint">${esc(fd.note||'点击目录逐层下钻，面包屑或“返回上一级”回退')}</span></div>
   ${capped?`<div class="banner">${capped}</div>`:''}
   <div class="controls" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">${crumbs}<span style="flex:1"></span>
     ${atRoot?'':'<button class="secondary" id="fd-up">↑ 返回上一级</button>'}
@@ -331,41 +262,46 @@ async function gotoFolder(parent){
   }catch(e){if(!aborted(e))toast(e.message)}
 }
 
-async function workspaceDetail(id){const controller=navAbort;const[m,g,fd]=await Promise.all([api('/api/v1/metrics/workspaces/'+id+'/months'),optional(api('/api/v1/workspaces/'+id)),optional(api('/api/v1/baseline/workspaces/'+id+'/folders'))]);
-  try{await loadWorkspaceNames()}catch(e){if(aborted(e))throw e}
-  const name=state.coverageNames[id]||id;
+async function workspaceDetail(id){const controller=navAbort;
+  const g=await api('/api/v1/workspaces/'+encodeURIComponent(id));
+  const name=g.name||id;
+  const m={months:g.monthly_document_counts,total_files:g.document_count};
   ensureCurrentNav(controller);
   shell('知识库详情',name,`
   <section class="card kg-panel"><div class="kg-panel-heading"><div><h2>知识库新增趋势</h2><p>${nf(m.total_files)} 份文件 · 点击月份查看每日新增</p></div><div class="controls"><button class="secondary" id="back">← 返回知识库</button><button class="primary" id="ws-find">检索此库文档 →</button></div></div><div id="wsChart" class="chart"></div></section>
-  ${fd?'<section class="card section-gap" id="folderCard"><div class="empty loading">正在加载目录…</div></section>':''}
+  <section class="card section-gap" id="folderCard"><div class="card-head"><h2>历史快照目录</h2><button class="secondary" id="load-folders">查看目录</button></div><p class="hint">历史快照仅供追溯，最新文件请使用上方的库内检索。</p></section>
   ${g?`<section class="grid two-cols section-gap"><form class="card" id="governance-form"><h2>治理归属与角色</h2><div class="form-grid" style="margin-top:12px">
     <label class="form-field"><span class="field-label">归属部门 ID</span><input class="input" name="owner_department_id" value="${esc(g.owner_department_id||'')}"></label>
     <label class="form-field"><span class="field-label">归属部门名称</span><input class="input" name="owner_department_name" value="${esc(g.owner_department_name||'')}"></label>
     <label class="form-field"><span class="field-label">业务组名称</span><input class="input" name="owner_biz_group_name" value="${esc(g.owner_biz_group_name||'')}"></label>
-    <label class="form-field"><span class="field-label">管理员（employeeKey，逗号分隔）</span><input class="input" name="administrators" value="${esc((g.administrators||[]).join(','))}"></label>
-    <label class="form-field full"><span class="field-label">审核员（employeeKey，逗号分隔）</span><input class="input" name="reviewers" value="${esc((g.reviewers||[]).join(','))}"></label></div>
-    <p class="hint">员工归属以 bi_center 契约为准；仅 matched 且 includeInOfficialStats 的身份进入正式统计。</p><button class="primary">保存治理配置</button></form>
+    <label class="form-field"><span class="field-label">管理员（employeeKey，逗号分隔）</span><input class="input" name="administrators" value="${esc((g.administrator_keys||g.administrators||[]).join(','))}"></label>
+    <label class="form-field full"><span class="field-label">审核员（employeeKey，逗号分隔）</span><input class="input" name="reviewers" value="${esc((g.reviewer_keys||g.reviewers||[]).join(','))}"></label></div>
+    <p class="hint">修改知识库归属会影响部门统计。员工归属由 bi_center 提供。</p><button class="primary">保存治理配置</button></form>
   <section class="card"><h2>基本信息</h2><p class="hint">知识库 ID：${esc(id)}</p><p class="hint">创建：${fmt((g.source_created_at||'').slice(0,10))} · 最近更新：${fmt((g.source_updated_at||'').slice(0,10))}</p>${g.url?`<p class="hint"><a href="${safeLink(g.url)}" target="_blank" rel="noopener">在钉钉中打开 ↗</a></p>`:''}<p class="hint">实时同步文档数：${nf(g.document_count)}</p></section></section>`:''}`);
   const months=m.months.map(row=>({label:row.month,total:row.count}));
   renderChart('wsChart',lineOption(months,'trend'));
   bindChartDrill('wsChart',{keys:months.map(row=>row.label),labels:months.map(row=>row.label),
     onDrill:month=>goToAnalysis('',month,'',{id,name})});
-  state.fold=fd?{ws:id,data:fd}:null;
-  renderFolderPanel();
+  state.fold={ws:id,data:null};
+  document.querySelector('#load-folders').onclick=async e=>{
+    const b=e.currentTarget;b.disabled=true;b.textContent='正在加载…';
+    try{await gotoFolder('')}finally{b.disabled=false;b.textContent='查看目录'}
+  };
   document.querySelector('#back').onclick=()=>goBack('workspaces');
   document.querySelector('#ws-find').onclick=()=>exploreRoute('documents',{ws:id,wsName:name});
   const form=document.querySelector('#governance-form');
-  if(form)form.onsubmit=async e=>{e.preventDefault();const f=new FormData(e.currentTarget),arr=k=>String(f.get(k)||'').split(',').map(x=>x.trim()).filter(Boolean);
-    await api('/api/v1/workspaces/'+id+'/governance',{method:'PATCH',body:JSON.stringify({owner_department_id:f.get('owner_department_id'),owner_department_name:f.get('owner_department_name'),owner_biz_group_name:f.get('owner_biz_group_name'),administrators:arr('administrators'),reviewers:arr('reviewers')})});toast('治理配置已保存')}}
+  if(form&&!g.can_manage){form.querySelectorAll('input').forEach(el=>el.readOnly=true);form.querySelector('button').hidden=true;return}
+  if(form)form.onsubmit=async e=>{e.preventDefault();const f=new FormData(e.currentTarget),arr=k=>String(f.get(k)||'').split(/[,，]/).map(x=>x.trim()).filter(Boolean);
+    try{await api('/api/v1/workspaces/'+encodeURIComponent(id)+'/governance',{method:'PATCH',body:JSON.stringify({owner_department_id:f.get('owner_department_id'),owner_department_name:f.get('owner_department_name'),owner_biz_group_name:f.get('owner_biz_group_name'),administrators:arr('administrators'),reviewers:arr('reviewers')})});toast('治理配置已保存')}catch(e){if(!aborted(e))toast(e.message)}}}
 
-const MODEL_PRESETS=['qwen3.7-plus','qwen3.7-max','qwen3.6-plus','qwen3.6-flash','deepseek-v4-pro','deepseek-v4-flash','deepseek-v3.2','kimi-k2.7-code','kimi-k2.6','kimi-k2.5','glm-5.2','glm-5.1','glm-5','MiniMax-M2.5'];
+const MODEL_PRESETS=['~deepseek/deepseek-flash-latest','qwen3.7-plus','qwen3.7-max','qwen3.6-plus','qwen3.6-flash','deepseek-v4-pro','deepseek-v4-flash','deepseek-v3.2','kimi-k2.7-code','kimi-k2.6','kimi-k2.5','glm-5.2','glm-5.1','glm-5','MiniMax-M2.5'];
 async function models(editing){const controller=navAbort;const d=await api('/api/v1/model-configs');
   const cur=editing?d.items.find(x=>x.id===editing):null;
   const f=cur||{name:'',provider:'openai_compatible',base_url:'',model_name:'',temperature:null,thinking_mode:'',timeout_seconds:60,enabled:false,version:'v1',has_key:false,api_key_masked:''};
   ensureCurrentNav(controller);
-  shell('模型配置',`评分规则 ${d.rule_version}${d.automation_paused?' · 自动评审已暂停':''} · ${d.api_key_policy}`,`
+  shell('模型配置','正式抽评使用 NeoFlow 的 DeepSeek Flash，温度为 0，关闭思考模式。',operationsNav('models')+`
   <div class="grid two-cols">
-  <form class="card" id="model-form"><div class="card-head"><h2>${esc(cur?'编辑：'+cur.name:'新建模型配置')}</h2>${cur?'<button type="button" class="secondary" id="cancel-edit">取消编辑</button>':''}</div>
+  <details class="card gov-model" ${cur||!d.items.length?'open':''}><summary>${cur?'编辑配置':'添加模型配置'}</summary><form id="model-form"><div class="card-head"><h2>${esc(cur?'编辑：'+cur.name:'新建模型配置')}</h2>${cur?'<button type="button" class="secondary" id="cancel-edit">取消编辑</button>':''}</div>
     <div class="form-grid">
     <label class="form-field"><span class="field-label">配置名称</span><input class="input" name="name" required value="${esc(f.name)}" ${cur?'readonly':''} placeholder="knowledge-review-prod"></label>
     <label class="form-field"><span class="field-label">服务提供商</span><input class="input" name="provider" value="${esc(f.provider)}" list="providers"><datalist id="providers"><option value="openai_compatible"><option value="tokenplan"><option value="dashscope"></datalist></label>
@@ -376,14 +312,14 @@ async function models(editing){const controller=navAbort;const d=await api('/api
     <label class="form-field"><span class="field-label">思考模式</span><select class="input" name="thinking_mode"><option value="" ${!f.thinking_mode?'selected':''}>模型默认</option><option value="on" ${f.thinking_mode==='on'?'selected':''}>开启</option><option value="off" ${f.thinking_mode==='off'?'selected':''}>关闭</option></select></label>
     <label class="form-field"><span class="field-label">超时（秒）</span><input class="input" name="timeout_seconds" type="number" min="1" max="120" value="${esc(f.timeout_seconds)}"></label>
     <label class="form-field"><span class="field-label">版本标记</span><input class="input" name="version" value="${esc(f.version)}"></label>
-    <label class="form-field"><span class="field-label">启用</span><select class="input" name="enabled"><option value="false" ${!f.enabled?'selected':''}>否（用规则引擎）</option><option value="true" ${f.enabled?'selected':''}>是（唯一启用）</option></select></label>
+    <label class="form-field"><span class="field-label">启用</span><select class="input" name="enabled"><option value="false" ${!f.enabled?'selected':''}>否（不启用）</option><option value="true" ${f.enabled?'selected':''}>是（唯一启用）</option></select></label>
     </div>
     <p class="hint">评审正文仅在任务执行期间存在于内存/tmpfs，评完即释放；Key 只回显掩码。</p>
-    <button class="primary">${cur?'保存修改':'创建配置'}</button></form>
-  <section class="card"><h2>已保存配置</h2>${d.items.length?`<div class="table-wrap"><table class="data-table"><thead><tr><th>名称 / 模型</th><th class="hide-sm">参数</th><th>状态</th><th></th></tr></thead><tbody>
+    <button class="primary">${cur?'保存修改':'创建配置'}</button></form></details>
+  <section class="card gov-model-list"><h2>已保存配置</h2>${d.items.length?`<div class="table-wrap"><table class="data-table"><thead><tr><th>名称 / 模型</th><th class="hide-sm">参数</th><th>状态</th><th></th></tr></thead><tbody>
     ${d.items.map(x=>`<tr><td><b>${esc(x.name)}</b><br><small>${esc(x.model_name||'—')} · ${esc(x.base_url.replace('https://','').slice(0,28))}…</small></td><td class="hide-sm"><small>温度 ${x.temperature??'默认'} · 思考 ${x.thinking_mode==='on'?'开':x.thinking_mode==='off'?'关':'默认'} · Key ${esc(x.has_key?x.api_key_masked:'ENV')}</small></td><td>${x.enabled?'<span class="badge pass">启用中</span>':'<span class="badge">停用</span>'}</td>
     <td><div class="controls"><button class="secondary" data-edit="${esc(x.id)}">编辑</button><button class="secondary" data-check="${esc(x.id)}">测试</button><button class="secondary" data-history="${esc(x.id)}">历史</button></div></td></tr>`).join('')}
-  </tbody></table></div><div id="history-box" class="section-gap"></div>`:'<div class="empty">尚未配置模型，评分使用可审计的 V1.1 规则引擎。</div>'}</section></div>`);
+  </tbody></table></div><div id="history-box" class="section-gap"></div>`:'<div class="empty">尚未配置模型，正式抽评不可用。</div>'}</section></div>`);
   const form=document.querySelector('#model-form');
   form.onsubmit=async e=>{e.preventDefault();const fd=new FormData(form);
     const body={name:fd.get('name'),provider:fd.get('provider'),base_url:fd.get('base_url'),model_name:fd.get('model_name'),
@@ -394,10 +330,10 @@ async function models(editing){const controller=navAbort;const d=await api('/api
     try{if(cur){await api('/api/v1/model-configs/'+cur.id,{method:'PUT',body:JSON.stringify(body)})}else{await api('/api/v1/model-configs',{method:'POST',body:JSON.stringify(body)})}
       toast('已保存');models()}catch(err){toast(err.message)}};
   const cancel=document.querySelector('#cancel-edit');if(cancel)cancel.onclick=()=>models();
-  document.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>models(Number(b.dataset.edit)));
+  document.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>models(Number(b.dataset.edit)).then(()=>document.querySelector('#model-form')?.scrollIntoView({block:'center'})));
   document.querySelectorAll('[data-check]').forEach(b=>b.onclick=async()=>{b.disabled=true;try{const r=await api('/api/v1/model-configs/'+b.dataset.check+'/connection-check',{method:'POST'});toast(r.status+'：'+r.message)}catch(e){toast(e.message)}b.disabled=false});
   document.querySelectorAll('[data-history]').forEach(b=>b.onclick=async()=>{const id=b.dataset.history;const h=await api('/api/v1/model-configs/'+id+'/history');
-    document.querySelector('#history-box').innerHTML=`<h2>历史版本（配置 #${esc(id)}）</h2>${h.items.length?`<div class="table-wrap"><table class="data-table"><thead><tr><th>时间</th><th>动作</th><th>模型 / 参数</th><th></th></tr></thead><tbody>
+    ensureCurrentNav(controller);document.querySelector('#history-box').innerHTML=`<h2>历史版本（配置 #${esc(id)}）</h2>${h.items.length?`<div class="table-wrap"><table class="data-table"><thead><tr><th>时间</th><th>动作</th><th>模型 / 参数</th><th></th></tr></thead><tbody>
       ${h.items.map(it=>`<tr><td><small>${esc((it.saved_at||'').replace('T',' ').slice(0,16))}</small></td><td><span class="badge">${esc({create:'创建',update:'修改前留档',rollback:'回滚后'}[it.action]||it.action)}</span></td><td><small>${esc(it.model_name)} · 温度${esc(it.temperature??'默认')} · 思考${esc(it.thinking_mode||'默认')} · ${esc(it.version)} · Key ${esc(it.api_key_masked||'ENV')}</small></td><td><button class="secondary" data-rb="${esc(it.id)}" data-cfg="${esc(id)}">回滚到此</button></td></tr>`).join('')}
     </tbody></table></div>`:'<p class="hint">暂无历史。</p>'}`;
     document.querySelectorAll('[data-rb]').forEach(r=>r.onclick=async()=>{if(!confirm('回滚到该历史版本？当前状态会先留档。'))return;
@@ -408,9 +344,9 @@ function diagnosticItems(d){
   return `<h2>外部接口状态</h2><p class="hint">打开页面只读取本地状态；点击测试才访问对应服务。</p>${d.items.map(x=>`<div class="diagnostic"><span class="health ${esc(x.status)}"></span><div><b>${esc(x.name)}</b><br><small class="probe-status">${esc(labels[x.status]||x.status)}</small></div><span class="message">${esc(x.message)}</span>${x.target?`<button class="secondary" data-probe="${esc(x.target)}" ${['paused','disabled','not_configured'].includes(x.status)?'disabled':''}>测试连接</button>`:''}</div>`).join('')}`
 }
 async function diagnostics(){const controller=navAbort;
-  const sections=['connectivity','usage','sync','notifications','performance'];
-  const collapsed={sync:'历史采集异常',notifications:'评审通知记录',performance:'接口性能'};
-  shell('运行状态','查看采集额度、外部连接和历史异常。',sections.map(name=>{
+  const sections=['summary','connectivity','usage','sync','performance'];
+  const collapsed={connectivity:'连接与测试',usage:'钉钉接口明细',sync:'历史采集异常',performance:'接口性能'};
+  shell('运行状态','查看采集进度、正式抽评、BI 回执和用量。',operationsNav('diagnostics')+sections.map(name=>{
     const content=`<section ${collapsed[name]?'':'class="card section-gap"'} id="diagnostic-${name}"><div class="empty loading">正在读取状态…</div></section>`;
     return collapsed[name]?`<details class="card section-gap kg-operation-detail"><summary>${collapsed[name]}</summary>${content}</details>`:content;
   }).join(''));
@@ -437,10 +373,11 @@ async function diagnostics(){const controller=navAbort;
     return load();
   }
   await Promise.allSettled([
+    section('summary','/api/v1/operations',operationsSummary),
     section('connectivity','/api/v1/diagnostics/connectivity',diagnosticItems),
-    section('usage','/api/v1/diagnostics/api-usage',u=>`<h2>接口额度与采集状态</h2><p class="hint">${esc(u.measurement)}。月度总上限 ${nf(u.limits.monthly)} 次，当前可用上限 ${nf(u.limits.effective_monthly ?? u.limits.monthly)} 次。${u.limits.org_review_at && u.limits.effective_monthly < u.limits.monthly ? `超过 ${nf(u.limits.org_review_at)} 次需核对组织余量。` : ''}本机进程共享 ${nf(u.qps)} 次/秒限速。</p><p>全量校准：${u.switches.full_scan?'已启用':'已暂停'} · 审计增量：${u.switches.audit_pull?'运行中':'已暂停'} · 自动评审：${u.switches.reviews?'已启用':'已暂停'}</p><div class="table-wrap"><table class="data-table"><thead><tr><th>统计期间</th><th>接口</th><th class="num">请求次数</th></tr></thead><tbody>${u.items.map(x=>`<tr><td>${esc(x.period)}</td><td>${esc(x.interface)}</td><td class="num">${nf(x.calls)}</td></tr>`).join('')}</tbody></table></div>`),
+    section('usage','/api/v1/operations',d=>`<p class="hint">${esc(d.usage.measurement)}</p><div class="table-wrap"><table class="gov-table"><thead><tr><th>统计周期</th><th>接口</th><th>请求数</th></tr></thead><tbody>${d.usage.items.map(x=>`<tr><td>${esc(x.period)}</td><td>${esc(x.interface)}</td><td>${nf(x.calls)}</td></tr>`).join('')}</tbody></table></div>`),
     section('sync','/api/v1/diagnostics/sync-runs?status=failed',d=>`<h2>历史采集异常</h2><p class="hint">以下保留失败发生时的记录，不代表当前连接或权限。全量暂停期间不会自动续采。时间为北京时间。</p>${d.items.length?`<div class="table-wrap"><table class="data-table"><thead><tr><th>知识库</th><th>失败说明</th><th>发生时间（北京时间）</th></tr></thead><tbody>${d.items.slice(0,10).map(x=>`<tr><td>${esc(x.workspace_name||'—')}</td><td>${esc(scanErrorText(x.error_code))}<br><small>${esc(x.error_code||'—')}</small></td><td>${esc(beijingTime(x.created_at))}</td></tr>`).join('')}</tbody></table></div>`:'<p class="hint">暂无失败记录。</p>'}`),
-    section('notifications','/api/v1/notifications?limit=10',d=>`<h2>评审结果通知</h2><p>${d.notify_enabled?'已启用':'已暂停'}</p><p class="hint">暂停期间不发送通知。</p><div class="table-wrap"><table class="data-table"><thead><tr><th>时间（北京时间）</th><th>标题</th><th>状态</th><th>错误码</th></tr></thead><tbody>${d.items.map(x=>`<tr><td>${esc(beijingTime(x.created_at))}</td><td>${esc(x.title||'—')}</td><td>${esc(x.status||'—')}</td><td>${esc(x.error_code||'—')}</td></tr>`).join('')}</tbody></table></div>`),
+
     section('performance','/api/v1/diagnostics/performance',d=>`<h2>页面接口性能</h2><p class="hint">本次进程运行期间的有界采样，接口耗时包含会话校验和等待；前台 SQL 列不含后台缓存刷新，刷新任务单独列出。</p><div class="table-wrap"><table class="data-table"><thead><tr><th>接口</th><th>采样数</th><th>p95 毫秒</th><th>平均前台 SQL 毫秒</th><th>缓存命中</th><th>失败</th></tr></thead><tbody>${d.items.map(x=>`<tr><td>${esc(x.route)}</td><td>${nf(x.samples)}</td><td>${x.p95_ms}</td><td>${x.db_avg_ms}</td><td>${nf(x.cache_hits)}</td><td>${nf(x.errors)}</td></tr>`).join('')}</tbody></table></div><h3>缓存刷新</h3>${d.refreshes.map(x=>`<p class="hint">${esc(x.endpoint)}：p95 ${x.p95_ms} 毫秒，平均 SQL ${x.db_avg_ms} 毫秒，失败 ${x.errors} 次。</p>`).join('')}`)
   ])
 }
@@ -470,7 +407,7 @@ async function rules(){const controller=navAbort;const d=await api('/api/v1/scor
   const metaLine=cur.config_id?`当前版本 v${cur.version} · 最近由 ${cur.updated_by||'—'} 于 ${(cur.updated_at||'').replace('T',' ').slice(0,16)} 修改`:'尚未保存过：当前生效的是内置 V1.1 默认参数';
   const editorsBox=st.dept?`<div class="controls" style="flex-wrap:wrap;gap:8px;margin-top:10px"><span class="field-label">规则维护人</span>${perm.is_admin?`<input class="input" id="rc-editors" style="flex:1;min-width:260px" placeholder="unionId:姓名, unionId:姓名（逗号分隔）" value="${esc((cur.editors||[]).map(e=>e.union_id+(e.name?':'+e.name:'')).join(', '))}"><button class="secondary" id="rc-editors-save">保存维护人</button>`:`<span class="hint">${esc((cur.editors||[]).map(e=>e.name||e.union_id).join('、')||'未指定（仅全局管理员可修改本部门规则）')}</span>`}</div>`:'';
   ensureCurrentNav(controller);
-  shell('评分规则配置',d.match_note,`
+  shell('旧版规则','此处的修改不影响正式抽评。',operationsNav('rules')+`<p><a class="gov-link" href="#/rules">← 返回正式规则</a></p>
   <section class="card"><div class="controls" style="flex-wrap:wrap;gap:8px">${chips}<span style="flex:1"></span>${addBox}</div></section>
   <section class="card section-gap"><div class="card-head"><h2>${esc(st.dept?st.dept+' · 部门规则':'全局默认规则')}</h2><div class="controls" style="flex-wrap:wrap;gap:8px">
     ${canEdit?`<button class="secondary" id="rc-fill-default">填入内置默认</button>${st.dept?'<button class="secondary" id="rc-fill-global">填入全局当前值</button>':''}`:''}
@@ -500,7 +437,7 @@ async function rules(){const controller=navAbort;const d=await api('/api/v1/scor
     return out}
   const save=document.querySelector('#rc-save');
   if(save)save.onclick=async()=>{try{const url=st.dept?'/api/v1/scoring-rules/departments/'+encodeURIComponent(st.dept):'/api/v1/scoring-rules/global';
-    await api(url,{method:'PUT',body:JSON.stringify({config:rcCollect()})});toast('已保存，之后的评审按新参数执行');rules()}catch(e){toast(e.message)}};
+    await api(url,{method:'PUT',body:JSON.stringify({config:rcCollect()})});toast('旧版规则已保存');rules()}catch(e){toast(e.message)}};
   const fillFrom=g=>{document.querySelector('#rc-dims').innerHTML=rcDimsHtml(d.catalog,g,canEdit);bindOff();
     document.querySelector('#rc-pass').value=g.pass_score;
     document.querySelector('#rc-weight').value=g.rule_weight==null?'':Math.round(g.rule_weight*100);toast('已填入，保存后生效')};
@@ -542,12 +479,12 @@ function renderUser(u){const box=document.querySelector('#userBox');if(!box)retu
 
 /* ---- hash router：#/视图、#/doc/:id、#/ws/:id。浏览器前进/后退可用，
    详情页"返回"走 history.back() 回到真实来源页。 ---- */
-const views={increments,documents,reviews,rules,workspaces,models,diagnostics};
+const views={increments,documents,reviews,rules:()=>formalRules(),workspaces,models:()=>models(),diagnostics};
 function routeOf(hash){const h=(hash||'').split('?')[0].replace(/^#\/?/,'');const i=h.indexOf('/');
   const head=i<0?h:h.slice(0,i),rest=i<0?'':decodeURIComponent(h.slice(i+1));
   if(head==='doc'&&rest)return{view:'documents',key:h,run:()=>documentDetail(rest)};
   if(head==='ws'&&rest)return{view:'workspaces',key:h,run:()=>workspaceDetail(rest)};
-  if(views[head])return{view:head,key:head,run:views[head],local:head==='increments'||head==='documents'};
+  if(views[head])return{view:head,key:head,run:views[head],local:['increments','documents','workspaces','reviews'].includes(head)};
   return{view:'increments',key:'increments',run:increments,local:true}}
 /* 页面骨架：点击导航后立刻有反馈，不再停在上一页直到接口返回；高度也和
    真实内容接近，落地时不会再把页面顶一下。 */
@@ -561,7 +498,7 @@ function render({restore=false,restoreMatch=false}={}){if(!state.authReady)retur
     history.replaceState(history.state,'',location.hash?location.hash.replace(/^#\/?overview/,'#/increments'):'#/increments');
   }
   navAbort=window.AbortController?new AbortController():null;
-  const r=routeOf(location.hash),local=r.local&&state.routeKey===r.key&&Boolean(document.querySelector(r.key==='increments'?'#treeCard':'#bl-results'));
+  const r=routeOf(location.hash),local=r.local&&state.routeKey===r.key&&Boolean(document.querySelector(r.key==='increments'?'#treeCard':r.key==='documents'?'#bl-results':'#gov-register'));
   state.renderEntry=ensureExplorerEntry();
   const position=restore||!local?explorerPosition(location.hash,restoreMatch):null;
   const anchor=history.state?.resultAnchor&&!restore;

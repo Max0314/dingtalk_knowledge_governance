@@ -104,6 +104,7 @@ class Settings(BaseSettings):
     dingtalk_search_monthly_limit: int = Field(default=0, ge=0)
     dingtalk_audit_daily_limit: int = Field(default=0, ge=0)
     dingtalk_org_review_at: int = Field(default=400000, ge=1)
+    dingtalk_org_review_required: bool = False
     dingtalk_org_approved_month: str = Field(default="", pattern=r"^(?:\d{4}-(?:0[1-9]|1[0-2]))?$")
     dingtalk_qps: int = Field(default=5, ge=1, le=10)
     dingtalk_rate_dir: str = ''
@@ -194,6 +195,10 @@ class Settings(BaseSettings):
     # A bounded, isolated run uses its own flag. General review remains paused.
     rd_pilot_execute: bool = False
     rd_sample_execute: bool = False
+    rd_managed_enabled: bool = False
+    rd_managed_hour: int = Field(default=2, ge=0, le=23)
+    rd_managed_daily_tokens: int = Field(default=120000, ge=25000, le=500000)
+    rd_managed_directory_calls: int = Field(default=20, ge=0, le=100)
     rd_sample_expand_20: int = Field(default=100, ge=20)
     rd_sample_expand_30: int = Field(default=300, ge=30)
     rd_pilot_monthly_token_cap: int = Field(default=600000, ge=7000, le=2_000_000)
