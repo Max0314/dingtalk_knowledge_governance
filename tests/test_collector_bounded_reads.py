@@ -63,6 +63,79 @@ def add_event(sessions, key='event', **overrides):
     with sessions.begin() as db:db.add(FileAuditEvent(**values))
 
 
+def test_node_batch_limit_and_storage_keys(collector, monkeypatch):
+    _, _, settings = collector
+    client = integrations.DingtalkClient(settings.model_copy(update={
+        "wiki_storage_space_id":"shared", "dingtalk_sync_operator_id":"service"}))
+    sizes, reserved = [], []
+    async def token():
+        return "synthetic"
+    class HTTP:
+        async def __aenter__(self): return self
+        async def __aexit__(self,*args): pass
+        async def post(self, url, **kwargs):
+            ids = kwargs["json"]["nodeIds"]
+            sizes.append(len(ids))
+            return httpx.Response(200, json={"nodes":[{"nodeId":k,"workspaceId":"ws"} for k in ids]})
+    monkeypatch.setattr(client, "_token_value", token)
+    monkeypatch.setattr(integrations, "reserve_call", lambda _, iface:reserved.append(iface))
+    monkeypatch.setattr(integrations, "outbound_client", lambda *a, **kw: HTTP())
+    keys = list(map(str,range(30)))
+    assert [r["node_id"] for r in asyncio.run(client.batch_query_wiki_nodes(keys+keys[:1], "op"))] == keys
+    assert sizes == [20,10] and reserved == ["wiki.batchQuery"]*2
+    detail = dict(id="123",spaceId="shared",uuid="uuid",parentId="42",type="FILE",status="NORMAL")
+    async def request(*a,**kw):
+        return httpx.Response(200,json={"resultItems":[dict(success=True,dentryId="123",dentry=detail)]})
+    monkeypatch.setattr(client, "_request", request)
+    assert asyncio.run(client.storage_links(["123"]))["123"]["parent"] == "42"
+    detail["spaceId"] = "other"
+    with pytest.raises(integrations.IntegrationError):
+        asyncio.run(client.storage_links(["123"]))
+
+
+def test_exact_lookup_avoids_fuzzy_and_never_reuses_deleted_title(collector, monkeypatch):
+    sessions, _, s = collector
+    settings = s.model_copy(update=dict(wiki_storage_space_id="shared",dingtalk_app_key="synthetic"))
+    add_event(sessions)
+    add_event(sessions, "gone", biz_id="9")
+    class Client:
+        def __init__(self, settings):pass
+        async def storage_links(self, ids):
+            return {k:dict(node="n"+k, kind="FILE", deleted=k=="9") for k in ids}
+        async def batch_query_wiki_nodes(self, ids, op):
+            assert ids==["n123456"]
+            return [dict(node_id=ids[0],workspace_id="synthetic-space",type="FILE",name="same-title.adoc",
+                         created_at=utcnow().isoformat(),has_children=False,extension="adoc")]
+    monkeypatch.setattr(audit_bridge,"DingtalkClient",Client)
+    with sessions() as db:
+        result=audit_bridge.process_audit_events(db,settings,drain_walks=False)
+        assert result["direct_upserts"]==1 and result["source_deleted"]==1
+        assert db.get(Document,"n9") is None and db.get(Document,"n123456")
+
+
+def test_deleted_incident_needs_uuid_and_replay_is_a_noop(collector,monkeypatch):
+    from app import incident_repair as repair
+    sessions,_,s=collector
+    s=s.model_copy(update=dict(bi_push_enabled=True,notify_on_pass=False))
+    add_event(sessions,action_view="知识库删除文件",processed=True,resolution="dead_letter_unmatched")
+    with sessions.begin() as db:
+        db.add(Document(node_id="x",workspace_id="synthetic-space",name="same-title.adoc"))
+        eid=db.scalar(select(FileAuditEvent.id))
+    calls=[]
+    class Client:
+        def __init__(self,s):pass
+        async def storage_links(self,ids):
+            calls.append(ids)
+            return {"123456":dict(node="x",kind="FILE",deleted=True)}
+    monkeypatch.setattr(repair,"SessionLocal",sessions)
+    monkeypatch.setattr(repair,"DingtalkClient",Client)
+    assert asyncio.run(repair.repair(s,[eid]))["deleted"]==1
+    assert asyncio.run(repair.repair(s,[eid]))["excluded"]==1
+    with sessions() as db:
+        assert db.get(Document,"x").is_deleted and db.get(FileAuditEvent,eid).matched_node_id=="x"
+    assert calls==[["123456"]]
+
+
 @pytest.mark.parametrize('storage', ['', 'synthetic-storage'])
 def test_local_only_backlog_cannot_starve_upload_locator_or_confirmed_refresh(collector, monkeypatch, storage):
     sessions, _, s = collector

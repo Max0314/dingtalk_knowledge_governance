@@ -7,7 +7,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 import httpx
 
 from . import genre as genre_mod
@@ -219,10 +219,67 @@ class DingtalkClient:
                                'path': str(path or '')[:1024]})
         return normalized
 
+    async def storage_links(self, ids: list[str]) -> dict[str, dict]:
+        """Read exact storage keys in the configured space. Display names are not Wiki names."""
+        space = self.settings.wiki_storage_space_id
+        operator = self.settings.dingtalk_sync_operator_id
+        keys = list(dict.fromkeys(ids))
+        if not keys:
+            return {}
+        if not space or not operator or len(keys) > 20 or not all(
+                k.isascii() and k.isdecimal() and 0 < len(k) <= 64 for k in keys):
+            raise IntegrationError("storage_keys_invalid", "缺少有效的存储空间、身份或文件编号。", 400)
+        reserve_call(self.settings, "storage.dentryDetails")
+        token = await self._token_value()
+        response = await self._request(
+            "POST", f"https://api.dingtalk.com/v1.0/storage/spaces/{quote(space, safe='')}/dentries/query",
+            params={"unionId": operator}, headers={"x-acs-dingtalk-access-token": token},
+            json={"dentryIds": keys, "option": {"withThumbnail": False}})
+        if response.is_error:
+            raise IntegrationError("storage_details_failed", "存储条目查询失败。", response.status_code)
+        try:
+            items = response.json()["resultItems"]
+            if not isinstance(items, list) or len(items) > len(keys):
+                raise ValueError
+            result, seen = {}, set()
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ValueError
+                if item.get("success") is not True and item.get("dentryId") is None:
+                    continue
+                key = str(item.get("dentryId", ""))
+                if key not in keys or key in seen:
+                    raise ValueError
+                seen.add(key)
+                if item.get("success") is not True:
+                    continue
+                entry = item.get("dentry")
+                if not isinstance(entry, dict) or str(entry.get("id")) != key or str(entry.get("spaceId")) != space:
+                    raise ValueError
+                node = entry.get("uuid")
+                if (not isinstance(node, str) or not node.strip() or len(node) > 128
+                        or entry.get("type") not in ("FILE", "FOLDER")
+                        or entry.get("status") not in ("NORMAL", "DELETED")):
+                    continue
+                parent = str(entry.get("parentId", ""))
+                result[key] = dict(node=node, parent=parent if parent.isascii() and parent.isdecimal()
+                                   and len(parent) <= 64 and parent != "0" else "",
+                                   kind=entry["type"], deleted=entry["status"] == "DELETED")
+            return result
+        except (KeyError, TypeError, ValueError):
+            raise IntegrationError("storage_details_invalid", "存储条目标识无法核实。", 502) from None
+
     async def batch_query_wiki_nodes(self, node_ids: list[str], operator_id: str) -> list[dict]:
         """POST /v2.0/wiki/nodes/batchQuery — nodeIds -> full nodes incl. workspaceId."""
-        if not node_ids:
-            return []
+        # Listing a folder accepts 30, batchQuery accepts 20. Never trust a
+        # partial set as proof that a same-title search had exactly one hit.
+        keys = list(dict.fromkeys(node_ids))
+        rows = []
+        for offset in range(0, len(keys), 20):
+            rows.extend(await self._wiki_batch(keys[offset:offset + 20], operator_id))
+        return rows
+
+    async def _wiki_batch(self, node_ids: list[str], operator_id: str) -> list[dict]:
         reserve_call(self.settings, "wiki.batchQuery")
         token = await self._token_value()
         async with outbound_client(self.settings, timeout=20) as client:
@@ -230,7 +287,8 @@ class DingtalkClient:
                 "https://api.dingtalk.com/v2.0/wiki/nodes/batchQuery",
                 params={"operatorId": operator_id},
                 headers={"x-acs-dingtalk-access-token": token},
-                json={"nodeIds": node_ids[:30]},
+                json={"nodeIds": node_ids},
+                extensions={"kg_node_count": len(node_ids)},
             )
         if response.is_error:
             raise IntegrationError("dingtalk_nodes_batch_failed", f"节点批量查询失败（HTTP {response.status_code}）。", response.status_code)

@@ -358,6 +358,67 @@ def test_folder_edge_repaired_after_four_pages_without_a_tree_walk(data, monkeyp
         assert paths(db, [db.get(Document, "a")]) == {("a", "p"): "/合成目录"}
 
 
+@pytest.mark.parametrize("fault", ["", "ws", "deleted", "cycle", "renamed", "changed", "sensitive", "duplicate"])
+def test_storage_ancestry_requires_live_wiki_and_exact_root(data, monkeypatch, fault):
+    from app.directory_repair import reconcile, paths
+    _, settings = managed_setup(data, monkeypatch)
+    settings = settings.model_copy(update=dict(wiki_storage_space_id="shared"))
+    with data.begin() as db:
+        doc = db.get(Document, "a")
+        doc.storage_dentry_id, doc.extension = "123", "docx"
+    calls = []
+    class Client:
+        async def workspace_detail(self, ws, op):
+            calls.append("root")
+            return dict(workspace_id=ws, root_node_id="root")
+        async def storage_links(self, keys):
+            calls.append("details")
+            values = {"123": ("a", "456"), "456": ("p", "456" if fault == "cycle" else "789"),
+                      "789": ("root", "")}
+            return {k:dict(node=values[k][0], parent=values[k][1], kind="FILE" if k == "123" else "FOLDER",
+                           deleted=fault == "deleted" and k == "456") for k in keys}
+        async def batch_query_wiki_nodes(self, ids, operator):
+            calls.append("wiki")
+            assert set(ids) == {"a", "p"} and operator == "service"
+            if fault == "changed":
+                with data.begin() as db:
+                    db.get(Document, "a").storage_dentry_id = "999"
+            nodes = [dict(node_id="a", workspace_id="a", type="FILE", name="合成测试报告", updated_at="2026-11-04"),
+                     dict(node_id="p", workspace_id="b" if fault == "ws" else "a", type="FOLDER",
+                          name="合同" if fault == "sensitive" else "合成目录")]
+            if fault == "renamed":
+                nodes[0]["name"] = "其他"
+            return nodes + (nodes[:1] if fault == "duplicate" else [])
+    result = asyncio.run(reconcile([dict(node="a")], settings, Client(), 5))
+    ok = fault in ("", "sensitive")
+    assert result == dict(calls=len(calls), repaired=int(ok)) and len(calls) <= 5
+    with data() as db:
+        doc = db.get(Document, "a")
+        assert doc.directory_pending != ok
+        assert bool(paths(db, [doc])) == ok
+        assert bool(sample.select_sample(db, settings, "2026-11")[0]) == (not fault)
+    if ok:
+        assert asyncio.run(reconcile([dict(node="a")], settings, Client(), 5))["calls"] == 0
+
+
+def test_only_zero_attempt_directory_run_can_resume_once(data, monkeypatch):
+    from app.rd_review_db import ManagedReviewRun
+    manager, settings = managed_setup(data, monkeypatch)
+    with data.begin() as db:
+        db.add(ManagedReviewRun(day="2026-11-15", month="2026-11", state="waiting_directory",
+            summary=dict(tokens=0, attempted=0, calls=20)))
+    monkeypatch.setattr(manager, "utcnow", lambda: datetime(2026,11,15,6,tzinfo=timezone.utc))
+    async def run_month(m, s, limit, result):
+        assert limit == 20 and m == "2026-11"
+        result.update(tokens=0, attempted=0, calls=5)
+        return "waiting_directory"
+    monkeypatch.setattr(manager, "run_month", run_month)
+    state, result = asyncio.run(manager.retry_directory_once("2026-11"))
+    assert state == "waiting_directory" and result["initial"]["calls"] == 20
+    with pytest.raises(sample.PilotError):
+        asyncio.run(manager.retry_directory_once("2026-11"))
+
+
 def run(manifest=None):
     return asyncio.run(sample.execute("2026-11", node_scope=True, approved=manifest))
 

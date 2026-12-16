@@ -2,6 +2,7 @@
 from collections import defaultdict
 from datetime import timedelta
 
+import httpx
 from sqlalchemy import false, select, true
 
 from .bi_snapshot import CST
@@ -31,7 +32,155 @@ def nearby_folders(db, workspaces):
     return found
 
 
+def _signature(doc):
+    return (doc.workspace_id, doc.node_id, doc.storage_dentry_id, doc.name, doc.source_updated_at,
+            doc.parent_node_id, doc.directory_pending, doc.metadata_applied_at)
+
+
+def _attach(chain, root, wiki, signature):
+    """Commit a complete, same-library path or nothing. No HTTP while rows are locked."""
+    ws, node = signature[:2]
+    if not chain or chain[0] != node or root in chain or len(set(chain)) != len(chain):
+        return False
+    for index, key in enumerate(chain):
+        hit = wiki.get(key)
+        if (not hit or hit.get("workspace_id") != ws or not (hit.get("name") or "").strip()
+                or len(hit["name"]) > 512 or hit.get("type") != ("FOLDER" if index else "FILE")):
+            return False
+    if not signature[4] or (wiki[node]["name"], wiki[node].get("updated_at")) != signature[3:5]:
+        return False
+    with SessionLocal.begin() as db:
+        anchor = db.get(DirectoryRoot, ws, with_for_update=True)
+        if not anchor or anchor.node_id != root:
+            return False
+        existing = {d.node_id: d for d in db.scalars(select(Document).where(
+            Document.node_id.in_(chain)).order_by(Document.node_id).with_for_update())}
+        doc = existing.get(node)
+        if not doc or doc.is_folder or doc.is_deleted or _signature(doc) != signature:
+            return False
+        edges = list(zip(chain, chain[1:] + [root]))
+        for key, parent in edges[1:]:
+            folder = existing.get(key)
+            if folder and (folder.workspace_id != ws or not folder.is_folder or folder.is_deleted
+                           or folder.name != wiki[key]["name"] or (not folder.directory_pending
+                           and folder.parent_node_id and folder.parent_node_id != parent)):
+                return False
+        for key, parent in edges:
+            row = existing.get(key)
+            if row is None:
+                row = Document(node_id=key, workspace_id=ws, is_folder=True, name=wiki[key]["name"],
+                               source_created_at=wiki[key].get("created_at") or "",
+                               source_updated_at=wiki[key].get("updated_at") or "")
+                db.add(row)
+            row.parent_node_id, row.directory_pending = parent, False
+        return True
+
+
+async def _by_id(targets, settings, client, limit):
+    """Follow storage IDs upwards, then confirm every UUID and display name through Wiki."""
+    with SessionLocal() as db:
+        known = {x.workspace_id: x.node_id for x in db.scalars(select(DirectoryRoot).where(
+            DirectoryRoot.workspace_id.in_({t[0] for t in targets})))}
+    operator = settings.dingtalk_sync_operator_id
+    calls = repaired = 0
+    try:
+        for ws in dict.fromkeys(t[0] for t in targets):
+            if ws in known or calls + 3 > limit:
+                continue
+            calls += 1
+            try:
+                info = await client.workspace_detail(ws, operator)
+            except IntegrationError as exc:
+                if exc.status_code in (403, 404):
+                    continue
+                raise
+            if info.get("workspace_id") == ws and info.get("root_node_id"):
+                with SessionLocal.begin() as db:
+                    if not db.get(DirectoryRoot, ws):
+                        db.add(DirectoryRoot(workspace_id=ws, node_id=info["root_node_id"]))
+                known[ws] = info["root_node_id"]
+
+        pending = [(t, t[2], []) for t in targets if t[0] in known]
+        links, complete = {}, []
+        for _ in range(14):  # file + up to 12 ancestors + root
+            missing = list(dict.fromkeys(k for _, k, _ in pending if k not in links))
+            if missing:
+                if calls + 2 > limit:
+                    break
+                calls += 1
+                links.update(await client.storage_links(missing))
+            following = []
+            for target, key, chain in pending:
+                link = links.get(key)
+                if not link or link["deleted"] or link["node"] in chain:
+                    continue
+                if not chain and (link["node"] != target[1] or link["kind"] != "FILE"):
+                    continue
+                if chain and link["kind"] != "FOLDER":
+                    continue
+                if chain and link["node"] == known[target[0]]:
+                    complete.append((target, chain))
+                elif link["parent"]:
+                    following.append((target, link["parent"], chain + [link["node"]]))
+            pending = following
+            if not pending:
+                break
+
+        wiki, duplicates = {}, set()
+        for target, chain in complete:
+            needed = [key for key in chain if key not in wiki]
+            if needed:
+                if calls >= limit:
+                    continue
+                # Coalesce the remaining paths, keeping the first path intact.
+                ids = list(dict.fromkeys(needed + [k for _, path in complete for k in path if k not in wiki]))[:20]
+                calls += 1
+                wiki.update(dict.fromkeys(ids))
+                for hit in await client.batch_query_wiki_nodes(ids, operator):
+                    key = hit.get("node_id")
+                    if key in ids:
+                        if wiki[key] is not None:
+                            duplicates.add(key)
+                        wiki[key] = hit
+            if not duplicates.intersection(chain) and _attach(chain, known[target[0]], wiki, target):
+                repaired += 1
+    except (IntegrationError, httpx.RequestError, TimeoutError):
+        return dict(calls=calls, repaired=repaired, directory_wait=True)
+    return dict(calls=calls, repaired=repaired)
+
+
 async def reconcile(items, settings, client, limit):
+    if not items or not limit:
+        return dict(calls=0, repaired=0)
+    with SessionLocal() as db:
+        docs = {d.node_id: d for d in db.scalars(select(Document).where(
+            Document.node_id.in_([i["node"] for i in items]), Document.is_folder == false(),
+            Document.is_deleted == false()))}
+        known = paths(db, docs.values())
+        exact, other = [], []
+        for item in items:
+            doc = docs.get(item["node"])
+            if not doc or (not doc.directory_pending and (doc.workspace_id, doc.parent_node_id) in known):
+                continue
+            key = doc.storage_dentry_id
+            if settings.wiki_storage_space_id and key and key.isascii() and key.isdecimal():
+                exact.append(_signature(doc))
+            else:
+                other.append(item)
+    result = dict(calls=0, repaired=0)
+    if exact:
+        offset = (utcnow().astimezone(CST).date().toordinal() * 11) % len(exact)
+        result = await _by_id((exact[offset:] + exact[:offset])[:10], settings, client, limit)
+    if other and result["calls"] < limit and not result.get("directory_wait"):
+        fallback = await _by_page(other, settings, client, limit - result["calls"])
+        for key in ("calls", "repaired"):
+            result[key] += fallback[key]
+        if fallback.get("directory_wait"):
+            result["directory_wait"] = True
+    return result
+
+
+async def _by_page(items, settings, client, limit):
     """Bounded round-robin probes, never a recursive walk. Cursor holds opaque metadata only."""
     if not items or not limit:
         return dict(calls=0, repaired=0)
@@ -96,7 +245,15 @@ async def reconcile(items, settings, client, limit):
                     db.merge(DirectoryRoot(workspace_id=ws, node_id=root))
                 continue
             choices = list(dict.fromkeys([root, *folders.get(ws, [])]))
-            index = cursor.get("index", 0) % len(choices)
+            today = utcnow().astimezone(CST).date().toordinal()
+            checked = {key: day for key, day in cursor.get("checked", {}).items()
+                       if key in choices and today - day < 7}
+            start = cursor.get("index", 0) % len(choices)
+            index = next((i for i in [*range(start, len(choices)), *range(start)]
+                          if choices[i] not in checked), None)
+            if index is None:
+                del targets[ws]
+                continue
             parent = choices[index]
             pages = {key: value for key, value in cursor.get("pages", {}).items() if key in choices}
             token = pages.get(parent, "")
@@ -119,6 +276,7 @@ async def reconcile(items, settings, client, limit):
                 pages[parent] = nxt
             else:
                 pages.pop(parent, None)
+                checked[parent] = today
             with SessionLocal.begin() as db:
                 row = db.get(DirectoryRoot, ws, with_for_update=True)
                 if not row or row.node_id != root or (row.cursor or {}) != cursor:
@@ -139,7 +297,7 @@ async def reconcile(items, settings, client, limit):
                         doc.parent_node_id, doc.directory_pending, doc.path = parent, False, ""
                         repaired += 1
                     del targets[ws][node]
-                row.cursor = dict(index=(index+1) % len(choices), pages=pages)
+                row.cursor = dict(index=(index+1) % len(choices), pages=pages, checked=checked)
                 if not targets[ws]:
                     del targets[ws]
         if calls == before:

@@ -8,7 +8,7 @@ import logging
 import httpx
 
 from .config import Settings
-from .dingtalk_errors import PAUSE_INTERFACES, retry_after, upstream_block
+from .dingtalk_errors import PAUSE_INTERFACES, SAFE_CODES, retry_after, upstream_block
 
 logger = logging.getLogger('kg.dingtalk')
 DINGTALK_HOSTS = frozenset({'api.dingtalk.com', 'oapi.dingtalk.com'})
@@ -42,6 +42,8 @@ class _HostTLSAsyncTransport(httpx.AsyncBaseTransport):
 def _interface(path):
     if path.startswith('/v2.0/wiki/workspaces/'):
         return 'wiki.workspaceDetail'
+    if path.startswith('/v1.0/storage/spaces/') and path.endswith('/dentries/query'):
+        return 'storage.dentryDetails'
     return PAUSE_INTERFACES.get(path, 'other')
 
 
@@ -70,6 +72,11 @@ def outbound_client(settings: Settings, *, timeout: float = 5.0,
         except ValueError:
             payload = None
         payload = payload if isinstance(payload, dict) else {}
+        if _interface(url.path) == "wiki.batchQuery":
+            raw = payload.get("code")
+            logger.warning("Wiki batch failure http=%d provider=%s count=%d", response.status_code,
+                           raw if isinstance(raw, str) and raw in SAFE_CODES else "unknown",
+                           response.request.extensions.get("kg_node_count", 0))
         provider = str(payload.get('code') or payload.get('errcode') or '').lower()
         if response.status_code == 401 or provider in ('invalidaccesstoken', 'invalidtoken', '40014', '42001'):
             from .dingtalk_tokens import invalidate

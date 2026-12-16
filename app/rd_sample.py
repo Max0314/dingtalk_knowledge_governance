@@ -296,7 +296,8 @@ async def read_body(client, doc, settings, genre):
     spaces = None if doc.extension.lower() == "adoc" else [settings.wiki_storage_space_id]
     hits = await client.search_dentries(doc.name, settings.dingtalk_sync_operator_id, spaces, max_results=50)
     hit = next((x for x in hits if x["dentry_uuid"] == doc.node_id and x["name"] == doc.name), None)
-    if not hit or restricted_metadata(hit.get("path")) or metadata_hint(doc.name, hit.get("path") or "") != genre:
+    if (not hit or restricted_metadata(hit.get("path"))
+            or (hit.get("path") and metadata_hint(doc.name, hit["path"]) != genre)):
         raise PilotError("node_unconfirmed")
     content, source = await fetch_document_content(settings, doc, complete=True)
     if not content:

@@ -40,12 +40,15 @@ def claim(day, month):
 
 def verify(settings):
     if (not settings.rd_managed_enabled or not settings.rd_sample_execute or settings.rd_pilot_execute
+            or settings.notify_on_pass or settings.audit_alert_user_id
             or settings.demo_mode or not settings.bi_push_enabled or settings.stream_enabled):
         raise PilotError("isolated_sample_settings_required")
     isolated_reader(settings)
 
 
 async def run_month(month, settings, calls, result):
+    from .bi_projection import install_change_hooks
+    install_change_hooks()
     with SessionLocal() as db:
         sample.model_config(db)
         if sample.unresolved(db, today=True):
@@ -69,6 +72,7 @@ async def run_month(month, settings, calls, result):
             result["directory_wait"] = True
     report = await sample.execute(month, managed=True)
     outcomes = report.get("outcomes", {})
+    result["outcomes"] = dict(outcomes)
     result.update(eligible=report["candidates"], scored=report["scored"]-before["scored"],
                   tokens=report["tokens"]-before["tokens"], held=report["held"]-before["held"],
                   attempted=sum(outcomes.values()), skipped=sum(v for k,v in outcomes.items()
@@ -85,6 +89,35 @@ async def run_month(month, settings, calls, result):
     if result["skipped"] and not result["scored"]:
         return "needs_attention"
     return "complete"
+
+
+async def retry_directory_once(month):
+    """Operator-only recovery after a fix. Claim only a zero-attempt run for today."""
+    settings = get_settings()
+    verify(settings)
+    now = utcnow().astimezone(CST)
+    if month not in due_months(now, settings.rd_managed_hour):
+        raise PilotError("outside_managed_window")
+    key = (now.date().isoformat(), month)
+    with SessionLocal.begin() as db:
+        row = db.get(ManagedReviewRun, key, with_for_update=True)
+        if (not row or row.state != "waiting_directory" or row.summary.get("attempted") != 0
+                or row.summary.get("retry") or row.summary.get("tokens") != 0):
+            raise PilotError("directory_retry_not_available")
+        summary = dict(retry=True, initial=row.summary)
+        row.state, row.summary, row.finished_at = "running", summary, None
+        row.started_at = utcnow()
+    state = "blocked"
+    try:
+        state = await run_month(month, settings, settings.rd_managed_directory_calls, summary)
+    except (PilotError, PilotModelError) as exc:
+        summary["reason"] = exc.code
+    except Exception:
+        summary["reason"] = "execution_failed"
+    with SessionLocal.begin() as db:
+        row = db.get(ManagedReviewRun, key, with_for_update=True)
+        row.state, row.summary, row.finished_at = state, summary, utcnow()
+    return state, summary
 
 
 async def tick(now):

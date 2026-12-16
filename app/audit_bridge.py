@@ -404,9 +404,10 @@ def _enqueue_walk(db: Session, workspace_id: str, queued: set[str]) -> None:
 
 
 def _finish(db: Session, event: FileAuditEvent, resolution: str) -> None:
+    if not event.processed:
+        _tally_space(db, event)
     event.processed = True
     event.resolution = resolution
-    _tally_space(db, event)
 
 
 def _resolve_node_locally(db: Session, event: FileAuditEvent) -> str:
@@ -431,6 +432,19 @@ def _resolve_node_locally(db: Session, event: FileAuditEvent) -> str:
         if len(nodes) == 1:
             return nodes[0]
     return ""
+
+
+def verified_deleted_node(db, event, link):
+    """Only an exact tombstone for an existing file, never a title or a folder."""
+    if not link or not link["deleted"] or link["kind"] != "FILE":
+        return ""
+    doc = db.get(Document, link["node"], with_for_update=True)
+    if (not doc or doc.is_folder or doc.is_deleted
+            or (doc.storage_dentry_id and doc.storage_dentry_id != event.biz_id)
+            or (event.matched_node_id and event.matched_node_id != doc.node_id)
+            or _metadata_source_ms(db, doc) > event.gmt_create):
+        return ""
+    return doc.node_id
 
 
 def _handle_delete_restore(db: Session, settings: Settings, event: FileAuditEvent,
@@ -755,7 +769,7 @@ class _NodeBatcher:
         wanted = set(wanted)
         if not wanted or len(wanted) > 30:
             return []  # Do not silently discard ambiguous matches after the API's first 30.
-        if self.task is None or len(self.ids | wanted) > 30:
+        if self.task is None or len(self.ids | wanted) > 20:
             self.ids = set()
             self.task = asyncio.create_task(self._flush(self.ids))
             self.tasks.add(self.task)
@@ -1005,6 +1019,7 @@ def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool 
         attempted = []
         node_batch = _NodeBatcher(client, operator)
         searches = {}
+        links = {}
 
         async def _locate_one(event: FileAuditEvent):
             # Storage search returns dentryUuids (== wiki nodeIds) plus the
@@ -1012,6 +1027,14 @@ def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool 
             # each hit lives in. 两者都要带回：path 是目录归属的线索。
             names = _name_candidates(db, event)
             native_doc = (event.extension or "").lower() == "adoc"
+            link = links.get(event.biz_id)
+            if link:
+                # Numeric storage identity narrows the lookup. Only the Wiki
+                # response can establish name, workspace and event evidence.
+                nodes = await node_batch.query([link["node"]])
+                nodes = [n for n in nodes if n.get("type") == link["kind"]
+                         and n.get("workspace_id") and n.get("name") in names]
+                return event, names, [dict(dentry_uuid=link["node"], name=n["name"]) for n in nodes], nodes
             space_ids = None if native_doc else [settings.wiki_storage_space_id]
             dentries: list[dict] = []
             for name in names[:3]:
@@ -1067,7 +1090,31 @@ def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool 
 
             if not locatable:
                 return [], 0
-            tasks = [asyncio.create_task(_bounded(event)) for event in locatable]
+            keys = list(dict.fromkeys(e.biz_id for e in locatable
+                                      if e.biz_id and e.biz_id.isascii() and e.biz_id.isdecimal()))
+            if (settings.metadata_only and not settings.demo_mode and settings.wiki_storage_space_id
+                    and settings.dingtalk_app_key and keys):
+                db.commit()
+                try:
+                    links.update(await client.storage_links(keys))
+                except (IntegrationError, httpx.RequestError, TimeoutError):
+                    # The existing search route is still safe when the optional
+                    # storage lookup is unavailable. Its own budgets still apply.
+                    summary["storage_fallback"] = 1
+                summary["storage_keys"] = len(keys)
+                summary["storage_hits"] = len(links)
+            work = []
+            for e in locatable:
+                if links.get(e.biz_id, {}).get("deleted"):
+                    # Never resolve a stale upload to a different same-title
+                    # file. A tombstone is not permission to delete a Wiki row.
+                    _finish(db, e, "source_deleted")
+                    summary["source_deleted"] = summary.get("source_deleted", 0) + 1
+                else:
+                    work.append(e)
+            if not work:
+                return [], 0
+            tasks = [asyncio.create_task(_bounded(event)) for event in work]
             try:
                 done, pending = await asyncio.wait(tasks, timeout=LOCATE_TIME_BUDGET_SECONDS)
                 return [task.result() for task in tasks if task in done], len(pending)
@@ -1100,7 +1147,8 @@ def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool 
             exact_ids = {d.get("dentry_uuid") for d in dentries
                          if d.get("name") in names and d.get("dentry_uuid")}
             hits = ([node for node in nodes if node.get("node_id") in exact_ids]
-                    if native_doc else [node for node in nodes if node.get("name") in names])
+                    if native_doc else [node for node in nodes if node.get("node_id") in exact_ids
+                                        and node.get("name") in names])
             workspaces = {node.get("workspace_id") for node in hits if node.get("workspace_id")}
             if not workspaces:
                 unlocated += 1  # 尚未进搜索索引：保持 pending，下一轮重试
@@ -1178,6 +1226,33 @@ def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool 
             summary["dead_letter"] = summary.get("dead_letter", 0) + 1
     for event in confirmed_pending:
         expiry_pool.setdefault(event.id, event)
+    # Resolve old numeric deletes once, just before expiry. Budgeted per tick,
+    # with no HTTP inside a transaction and no replay of unrelated events.
+    if (settings.metadata_only and not settings.demo_mode and settings.wiki_storage_space_id
+            and settings.dingtalk_app_key):
+        deletes = [e for e in expiry_pool.values() if not e.processed and _action_kind(e) == "delete"
+                   and _expired(e, now_ms) and e.biz_id and e.biz_id.isascii() and e.biz_id.isdecimal()]
+        due = [e for e in deletes if not e.next_locate_at or e.next_locate_at.replace(tzinfo=timezone.utc) <= now]
+        checked = set()
+        if due and not _budget_is_waiting(db, settings, "storage.dentryDetails", summary):
+            db.commit()
+            try:
+                links = asyncio.run(DingtalkClient(settings).storage_links(
+                    list(dict.fromkeys(e.biz_id for e in due[:20]))))
+                checked.update(e.id for e in due[:20])
+            except (IntegrationError, httpx.RequestError, TimeoutError) as exc:
+                links = {}
+                summary["delete_lookup_wait"] = True
+                for e in due[:20]:
+                    e.next_locate_at = getattr(exc, "retry_at", None) or now + timedelta(minutes=10)
+            for e in due[:20]:
+                key = verified_deleted_node(db, e, links.get(e.biz_id))
+                if key:
+                    e.match_status, e.matched_node_id = "confirmed", key
+                    _handle_delete_restore(db, settings, e, "delete", summary)
+        for e in deletes:
+            if e.id not in checked:
+                expiry_pool.pop(e.id, None)
     for event in expiry_pool.values():
         if event.processed:
             continue
