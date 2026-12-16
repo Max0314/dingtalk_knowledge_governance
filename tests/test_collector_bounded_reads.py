@@ -113,6 +113,28 @@ def test_exact_lookup_avoids_fuzzy_and_never_reuses_deleted_title(collector, mon
         assert db.get(Document,"n9") is None and db.get(Document,"n123456")
 
 
+def test_confirmed_refresh_filters_tombstones_before_batch(collector,monkeypatch):
+    sessions, _, s = collector
+    s = s.model_copy(update=dict(wiki_storage_space_id="shared", dingtalk_app_key="synthetic"))
+    for biz in ["1", "2", "3"]:
+        add_event(sessions,biz,biz_id=biz,match_status="confirmed",matched_node_id="n"+biz)
+    class Client:
+        def __init__(self, settings):pass
+        async def storage_links(self, ids):
+            return {k:dict(node="other" if k=="3" else "n"+k, kind="FILE", deleted=k=="1") for k in ids}
+        async def batch_query_wiki_nodes(self, ids, op):
+            assert ids==["n2"]
+            return [dict(node_id="n2",workspace_id="synthetic-space",type="FILE",name="same-title.adoc",
+                         created_at=utcnow().isoformat(),has_children=False,extension="adoc")]
+    monkeypatch.setattr(audit_bridge,"DingtalkClient",Client)
+    with sessions() as db:
+        result=audit_bridge.process_audit_events(db,s,drain_walks=False)
+        assert result["source_deleted"]==result["metadata_refreshed"]==result["dead_letter"]==1
+        assert sorted(db.execute(select(FileAuditEvent.biz_id,FileAuditEvent.resolution)))==[
+            ("1","source_deleted"),("2","metadata_applied_review_paused"),("3","dead_letter_identity_conflict")]
+        assert db.get(Document,"n2") and not db.get(Document,"n1")
+
+
 def test_deleted_incident_needs_uuid_and_replay_is_a_noop(collector,monkeypatch):
     from app import incident_repair as repair
     sessions,_,s=collector

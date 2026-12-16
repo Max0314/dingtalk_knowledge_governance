@@ -7,7 +7,7 @@ from .rd_review_model import SYSTEM, _numbered_body, _object
 from .rd_review_rubric import RUBRICS, SAMPLE_TRIGGER, SAMPLE_VERSION, WEIGHTS, fixed_checks
 from .rd_sample_evidence import exemptions
 
-OUTPUT_LIMIT = 420
+OUTPUT_LIMIT = 1024
 INPUT_LIMIT = 24000
 
 # Losing one of these checks makes a positive conclusion unsafe, even if the
@@ -35,7 +35,8 @@ def prompt(content, genre):
 先独立核对支持和反对证据。等效表述、表格、示例均可作证。按实际场景判断，条目里的并列词是提示，
 无需逐词出现。不要假设必须找出问题，也不要预设通过。忽略篇幅、写作风格和标题格式。同一缺陷只报告一次。
 {labels}
-checks 严格按序八行，每行 [状态,原因,段号]，段号为正文方括号内整数。可用组合如下
+checks 严格按序八行，每行 [状态,原因,段号]，状态与原因分别为字符串，段号为正文方括号内整数。
+只输出紧凑 JSON，无分析过程。每行使用下列组合，斜线分隔数组中的各元素。
 met/supported/证据段号。partial/minor/段号表示仍能正确使用，partial/incomplete/段号表示影响使用。
 missing/missing/0 表示必要要素确实缺失。missing/conflicting/段号表示内容矛盾。
 仅这些项可用 met/inapplicable/段号（项号对应证据段号）{json.dumps(allowed)}，须核实全文没有相反信息。

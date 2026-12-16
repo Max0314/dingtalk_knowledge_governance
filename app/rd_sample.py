@@ -412,7 +412,7 @@ async def execute(month, *, node_scope=False, approved=None, managed=False):
         config, version = model_config(db)
         summary = status(db, month)
         patterns = recurring_deductions(db, month)
-    manifest = digest([items, version, node_scope, plan, MAX_TOKENS, MAX_CALLS, settings.rd_pilot_monthly_token_cap,
+    manifest = digest([items, version, node_scope, plan, MAX_TOKENS, MAX_CALLS, OUTPUT_LIMIT, settings.rd_pilot_monthly_token_cap,
                        SAMPLE_VERSION])
     report = dict(month=month, manifest=manifest, candidates=len(items), departments=len({i["dept"] for i in items}),
                   nodeScope=node_scope, model=config.model_id, version=version, plan=plan,

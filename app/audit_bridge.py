@@ -1310,6 +1310,33 @@ def _refresh_confirmed_metadata(db, settings, summary, window=()):
     rows = [e for e in rows if _action_kind(e) in {"review", "modify", "metadata"}]
     if not rows:
         return
+    client = DingtalkClient(settings)
+    # A historical lifecycle match can still refer to a deleted entry.
+    # One such UUID makes DingTalk reject the entire batch with HTTP 500.
+    keys = list(dict.fromkeys(e.biz_id for e in rows if e.biz_id and e.biz_id.isascii()
+                              and e.biz_id.isdecimal()))
+    if not settings.demo_mode and settings.wiki_storage_space_id and settings.dingtalk_app_key and keys:
+        db.commit()
+        try:
+            links = asyncio.run(client.storage_links(keys))
+        except (IntegrationError, httpx.RequestError, TimeoutError):
+            summary["refresh_storage_wait"] = len(rows)
+            return
+        active = []
+        for e in rows:
+            link = links.get(e.biz_id)
+            if link and link["node"] != e.matched_node_id:
+                _finish(db, e, "dead_letter_identity_conflict")
+                summary["dead_letter"] = summary.get("dead_letter", 0) + 1
+            elif link and link["deleted"]:
+                _finish(db, e, "source_deleted")
+                summary["source_deleted"] = summary.get("source_deleted", 0) + 1
+            else:
+                active.append(e)
+        rows = active
+        if not rows:
+            db.commit()
+            return
     prior = {e.id: (e.locate_attempts, e.last_attempt_at) for e in rows}
     for e in rows:
         e.last_attempt_at = now
@@ -1318,7 +1345,7 @@ def _refresh_confirmed_metadata(db, settings, summary, window=()):
     ids = sorted({e.matched_node_id for e in rows})
     db.commit()  # reservation survives failure; no row transaction across HTTP
     try:
-        nodes = asyncio.run(DingtalkClient(settings).batch_query_wiki_nodes(ids, settings.dingtalk_sync_operator_id))
+        nodes = asyncio.run(client.batch_query_wiki_nodes(ids, settings.dingtalk_sync_operator_id))
     except IntegrationError as exc:
         if exc.code in LOCAL_WAIT_CODES or exc.code in UPSTREAM_WAIT_CODES:
             for e in rows:
