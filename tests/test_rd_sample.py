@@ -1,9 +1,11 @@
 import asyncio
 from datetime import datetime, timezone
+import hashlib
 import json
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, inspect, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from app import bi_export, bi_projection, rd_sample as sample
@@ -13,6 +15,9 @@ from app.config import Settings
 from app.db import Base, Document, EmployeeOrgMonth, ModelConfig, ReviewInstance, ReviewJob, Workspace, utcnow
 from app.rd_review_model import Completion, FLASH_LATEST, HaikuConfig, PilotModelError, Usage
 from app.rd_sample_score import evaluate, prompt
+from app.rd_sample_evidence import classify, exemptions
+from app.rd_review_rubric import RUBRICS, SAMPLE_TRIGGER, SAMPLE_VERSION
+from app.rd_review_db import RDPilotCall
 
 
 def response(rows=None, **kw):
@@ -24,8 +29,9 @@ def test_grading_and_evidence():
     with pytest.raises(PilotModelError):
         HaikuConfig("https://neoflow-cn.neo-net.com/api/v1", FLASH_LATEST, "synthetic")
     checks = [["met", "supported", 1] for _ in range(8)]
-    checks[0] = checks[6] = ["partial", "incomplete", 1]
-    grade = evaluate(response(checks, critical="missing", text="private"), "测试报告", 1)
+    checks[0] = ["partial", "incomplete", 1]
+    checks[6] = ["partial", "hard_to_locate", 1, 2]
+    grade = evaluate(response(checks, critical="missing", text="private"), "测试报告", 2)
     assert grade["ai_score"] == 88.75 and grade["verdict"] == "manual_review"
     assert "private" not in str(grade)
     with pytest.raises(ValueError):
@@ -38,12 +44,109 @@ def test_grading_and_evidence():
         prompt("字" * 25000, "方案设计")
 
 
+def test_body_is_primary_and_can_abstain():
+    text = "阶段交付物\n测试环境和测试范围\n通过率 97%\n遗留问题"
+    assert classify(text, "") == classify(text, "方案设计") == ("测试报告", "body")
+    for ambiguous in ("只有日期和序号", "测试结果" * 10, "技术方案\n" + text,
+                      text + "\n参会人 会议时间 会议决议"):
+        with pytest.raises(ValueError, match="classification_pending"):
+            classify(ambiguous, "测试报告")
+    for restricted in ("机密", "原始附件", "合同", "数据台账"):
+        with pytest.raises(ValueError, match="restricted_content"):
+            classify(text + restricted, "测试报告")
+
+
+def test_exemption_requires_proof_and_normalizes_remaining_points():
+    body = "测试报告\n\n测试用例全部通过\n数据"
+    checks = [["met", "supported", 1]] * 8
+    checks[3] = ["met", "inapplicable", 2]
+    checks[4] = ["partial", "minor", 3]
+    rated = evaluate(response(checks), "测试报告", 3, content=body)
+    assert rated["ai_score"] == round(82.5 / 85 * 100, 2)
+    assert rated["dimensions"]["check_4"]["cap"] == 0
+    assert rated["dimensions"]["check_1"]["applicable_points"] == 85
+    for wrong in ("", "预期全部通过", body + "\n失败 2 项", body + "\n未执行部分用例", "全部通过"):
+        with pytest.raises(ValueError):
+            evaluate(response(checks), "测试报告", 4, content=wrong)
+    with pytest.raises(ValueError):
+        evaluate(response(checks), "方案设计", 3, content=body)
+    assert exemptions("无待办事项", "会议纪要") == {3: 1, 4: 1}
+    assert exemptions("无待办事项\n截止时间为明天", "会议纪要") == {}
+    assert exemptions("仅供知悉", "通知公告") == {4: 1}
+
+
+def test_no_default_language_penalty_or_generic_reason():
+    for name, item in RUBRICS.items():
+        if item.tier != "D":
+            assert evaluate(response(), name, 2)["ai_score"] == 100
+    checks = [["met", "supported", 1]] * 8
+    for row in (["partial", "incomplete", 1], ["partial", "unit_conflict", 1, 1],
+                ["partial", "hard_to_locate", 1, 2], ["partial", "term_conflict", 1, 3],
+                ["missing", "missing", 0], ["partial", "unit_conflict", True, 2]):
+        checks[7] = row
+        with pytest.raises(ValueError, match="invalid_check_evidence"):
+            evaluate(response(checks), "测试报告", 2)
+    checks[7] = ["partial", "term_conflict", 1, 2]
+    assert evaluate(response(checks), "测试报告", 2)["ai_score"] == 98.75
+    with pytest.raises(ValueError):
+        evaluate(response(checks), "测试报告", 2, content="重复段落\n重复段落")
+    checks[0] = checks[1] = ["partial", "minor", 1]
+    assert evaluate(response(checks), "测试报告", 2)["verdict"] == "manual_review"
+
+
+def test_critical_block_precedes_total():
+    for genre in ("方案设计", "测试报告", "测试用例", "部署变更与回滚"):
+        checks = [["met", "supported", 1]] * 8
+        checks[3] = ["missing", "missing", 0]
+        rated = evaluate(response(checks), genre, 1)
+        assert rated["ai_score"] == 85 and rated["verdict"] == "manual_review"
+        assert rated["dimensions"]["check_1"]["review_items"] == [4]
+    checks = [["met", "supported", 1]] * 8
+    checks[4] = ["missing", "conflicting", 1]
+    assert evaluate(response(checks), "测试报告", 1)["verdict"] == "manual_review"
+    with pytest.raises(ValueError):
+        evaluate(response(critical="not_applicable"), "测试报告", 1)
+
+
+def test_department_tiers_and_fair_order():
+    settings = Settings(_env_file=None)
+    assert [sample.department_target(n, settings) for n in (0, 99, 100, 299, 300, 999)] == [10, 10, 20, 20, 30, 30]
+    assert sample.closed(dict(calls=14), 10) and not sample.closed(dict(calls=14), 20)
+    assert sample.closed(dict(scored=20), 20) and not sample.closed(dict(scored=20), 30)
+    assert sample.closed(dict(tokens=144000), 30)
+    assert set(list(sample.interleave({"a": [1, 3, 4], "b": [2]}, "2026-12"))[:2]) == {1, 2}
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, rd_sample_expand_20=300, rd_sample_expand_30=300)
+
+
+def test_legacy_ledger_migration_is_repeatable_and_allows_multiple_pilot_rows(monkeypatch):
+    from app import db as schema
+    engine = create_engine("sqlite://")
+    monkeypatch.setattr(schema, "engine", engine)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE kg_rd_pilot_calls (sample_id TEXT PRIMARY KEY)")
+        conn.exec_driver_sql("INSERT INTO kg_rd_pilot_calls VALUES ('pilot-1'), ('pilot-2')")
+        conn.exec_driver_sql("CREATE TABLE review_instances (node_id TEXT, created_at DATETIME, "
+                             "content_fingerprint TEXT, review_scope TEXT)")
+    schema._ensure_columns()
+    schema._ensure_columns()
+    indexes = inspect(engine).get_indexes("review_instances")
+    assert any(i["column_names"] == ["content_fingerprint", "review_scope"] for i in indexes)
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql("SELECT sample_department, sample_fingerprint FROM kg_rd_pilot_calls").all() == [
+            ("", None), ("", None)]
+        conn.exec_driver_sql("INSERT INTO kg_rd_pilot_calls (sample_id,sample_fingerprint) VALUES ('s1','fp')")
+        with pytest.raises(IntegrityError):
+            conn.exec_driver_sql("INSERT INTO kg_rd_pilot_calls (sample_id,sample_fingerprint) VALUES ('s2','fp')")
+    engine.dispose()
+
+
 @pytest.fixture
 def data(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'sample.db'}")
     Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine, autoflush=False)
-    s = Settings(_env_file=None, metadata_only=True, review_enabled=False, notify_enabled=False,
+    s = Settings(_env_file=None, demo_mode=False, metadata_only=True, review_enabled=False, notify_enabled=False,
                  content_extract_enabled=False, rd_sample_execute=True).model_copy(
                      update={"dingtalk_sync_operator_id": "service", "bi_push_enabled": True})
     monkeypatch.setattr(sample, "SessionLocal", sessions)
@@ -73,7 +176,7 @@ def data(tmp_path, monkeypatch):
 
     async def content(settings, doc, *, complete):
         assert complete and not settings.notify_enabled and not settings.review_enabled
-        return "合成测试的结果与记录。" * 16, "test"
+        return "合成测试报告\n测试范围和环境。\n测试结果与遗留问题。\n" + "合成数据。" * 20, "test"
 
     monkeypatch.setattr(sample.NeoFlowChat, "catalogue_row", catalog)
     monkeypatch.setattr(sample.DingtalkClient, "search_dentries", lookup)
@@ -86,10 +189,151 @@ def run(manifest=None):
     return asyncio.run(sample.execute("2026-11", node_scope=True, approved=manifest))
 
 
+def test_held_review_is_audited_but_not_a_score(data, monkeypatch):
+    async def complete(*args, **kwargs):
+        rows = [["met", "supported", 1]] * 8
+        rows[3] = ["missing", "missing", 0]
+        return response(rows)
+
+    monkeypatch.setattr(sample.NeoFlowChat, "complete", complete)
+    report = run(run()["manifest"])
+    assert (report["scored"], report["held"], report["pending"]) == (0, 1, 0)
+    assert report["byDepartment"]["dept1"]["held"] == 1
+    with data.begin() as db:
+        review = db.scalars(select(ReviewInstance)).one()
+        assert review.rule_version == SAMPLE_VERSION and review.genre_source == "body"
+        assert review.ai_score == 85 and review.formal_score is None
+        assert db.scalar(select(ReviewInstance.formal_score)) is None
+        from app import main, metrics
+        pending = main.reviews_list(verdict="manual_review", month="2026-11", offset=0, limit=10, db=db)
+        assert pending["total"] == 1 and pending["items"][0]["ai_score"] is None
+        assert not metrics._latest_review_scores_by_period(db, "month", "2026")
+        rows, _ = bi_projection._projection_rows(db, ["a"], None)
+        quality = rows["a"]["quality"]
+        assert quality["manualReviewCount"] == 1 and quality["month"] == "2026-11"
+        assert quality["scoredDocumentCount"] == 0 and quality["scoreSum"] == "0.0000"
+        db.delete(db.get(BIFileFact, "a"))
+        db.flush()
+        bi_projection.apply_projections(db, rows)
+        parts, _ = _rd_month_parts(db, {"2026-11"}, {"a"})
+        assert parts["rd-month/2026-11"]["scoredDocumentCount"] == 0
+        assert not bi_export._review_qualities_by_month(db, bi_export._latest_review_subquery({"a"}))
+
+
+def test_legacy_preserved_and_cross_run_duplicate_never_sent(data, monkeypatch):
+    body = "测试报告\n测试环境\n测试结论\n" + "合成数据。" * 25
+
+    async def content(*args, **kwargs):
+        return body, "test"
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("duplicate was sent")
+
+    monkeypatch.setattr(sample, "fetch_document_content", content)
+    monkeypatch.setattr(sample.NeoFlowChat, "complete", forbidden)
+    with data.begin() as db:
+        db.add(ReviewInstance(review_instance_id="old", node_id="b", ai_score=92, verdict="pass",
+                              review_scope="full_content", rule_version="RD-S1.0", trigger=SAMPLE_TRIGGER,
+                              content_fingerprint=hashlib.sha256(body.encode()).hexdigest(),
+                              rule_config_ref="2026-11/rd-sample/old", created_at=datetime(2026, 12, 10)))
+        db.add(ReviewJob(job_id="historic", node_id="b", result_review_instance_id="old", trigger=SAMPLE_TRIGGER))
+        db.add(RDPilotCall(sample_id="historic", variant="official", attempt=1, batch_id="rd-sample-2026-11",
+                           state="settled", code="scored", reserved=800, total_tokens=506))
+        db.flush()
+        assert sample.status(db, "2026-11")["byDepartment"]["dept1"]["scored"] == 1
+        rows, _ = bi_projection._projection_rows(db, ["b"], None)
+        assert rows["b"]["quality"]["month"] == "2026-11"
+        assert db.scalar(select(bi_export._latest_review_subquery({"b"}).c.quality_month)) == "2026-11"
+    report = run(run()["manifest"])
+    assert report["calls"] == 1 and report["outcomes"] == {"duplicate_content": 1}
+
+
+def test_history_pattern_is_flagged_without_changing_scores(data):
+    # Replay only the aggregate shape of the earlier ten expression deductions.
+    with data.begin() as db:
+        for i in range(10):
+            key = f"prior-{i}"
+            db.add(ReviewInstance(review_instance_id=key, node_id="a", ai_score=82, verdict="pass", trigger=SAMPLE_TRIGGER,
+                                  rule_version="RD-S1.0", model_config_version="example", review_scope="full_content",
+                                  dimensions={"check_8": {"deduction": 1.25, "reason": "incomplete"},
+                                              "check_4": {"deduction": 15 if i < 2 else 0}}))
+            db.add(ReviewJob(job_id=key, node_id="a", result_review_instance_id=key, trigger=SAMPLE_TRIGGER))
+            db.add(RDPilotCall(sample_id=key, variant="official", attempt=1, batch_id="rd-sample-2026-11",
+                               state="settled", code="scored", reserved=500, total_tokens=450))
+        db.flush()
+        assert sample.recurring_deductions(db, "2026-11") == [
+            dict(rule="RD-S1.0", modelVersion="example", check=8, deducted=10, applicable=10)]
+        assert not sample.recurring_deductions(db, "2026-12")
+        assert list(db.scalars(select(ReviewInstance.formal_score))) == [82] * 10
+
+
+def test_prior_sent_fingerprint_from_another_month_blocks_another_charge(data, monkeypatch):
+    body = "测试范围\n测试结论\n" + "合成数据。" * 25
+
+    async def content(*args, **kwargs):
+        return body, "test"
+
+    monkeypatch.setattr(sample, "fetch_document_content", content)
+    with data.begin() as db:
+        db.add(RDPilotCall(sample_id="prior", variant="official", attempt=1, batch_id="rd-sample-2026-10",
+                           sample_fingerprint=hashlib.sha256(body.encode()).hexdigest(), state="sent", reserved=506))
+    report = run(run()["manifest"])
+    assert report["calls"] == 0 and report["outcomes"] == {"duplicate_content": 1}
+
+
+def test_two_departments_independent_and_retry_idempotent(data, monkeypatch):
+    with data.begin() as db:
+        db.get(Document, "a").uploader_name = "数字员工-合成"
+        db.add(Workspace(workspace_id="second", name="C-合成", owner_department_name="dept2", metadata_confirmed_at=utcnow()))
+        for ws, count in (("a", 12), ("second", 3)):
+            for i in range(count):
+                key = f"{ws}-{i}"
+                db.add(Document(node_id=key, workspace_id=ws, name=key, extension="adoc", path="/合成",
+                                source_created_at="2026-11-03", source_updated_at="2026-11-04", uploader_key="author"))
+                db.add(BIFileFact(node_id=key, projection_json=json.dumps({"workspaceId": ws, "day": "2026-11-03"}),
+                                  content_hash="test"))
+
+    async def lookup(self, key, *args, **kwargs):
+        return [{"name": key, "dentry_uuid": key, "path": "/合成"}]
+
+    async def content(settings, doc, *, complete):
+        return "测试范围\n测试环境及测试结果\n" + "合成记录。" * 25 + doc.node_id, "test"
+
+    async def complete(*args, **kwargs):
+        return response()
+
+    monkeypatch.setattr(sample.DingtalkClient, "search_dentries", lookup)
+    monkeypatch.setattr(sample, "fetch_document_content", content)
+    monkeypatch.setattr(sample.NeoFlowChat, "complete", complete)
+    preview = run()
+    assert len(preview["plan"]) == 7 and preview["candidates"] == 15
+    result = run(preview["manifest"])
+    assert result["byDepartment"]["dept1"]["scored"] == 10
+    assert result["byDepartment"]["dept2"]["scored"] == 3
+    assert result["calls"] == run(preview["manifest"])["calls"] == 13
+
+
+@pytest.mark.parametrize("path", ["合同", "台账", "原始附件", "敏感"])
+def test_unknown_filename_does_not_bypass_exclusions(data, monkeypatch, path):
+    with data.begin() as db:
+        db.get(Document, "a").path = path
+    assert run()["candidates"] == 0
+    with data.begin() as db:
+        db.get(Document, "a").path = ""
+
+    async def lookup(*args, **kwargs):
+        return [{"name": "合成测试报告", "dentry_uuid": "a", "path": path}]
+
+    monkeypatch.setattr(sample.DingtalkClient, "search_dentries", lookup)
+    assert run(run()["manifest"])["calls"] == 0
+
+
 def test_approved_real_flow_with_synthetic_transport(data, monkeypatch):
     async def complete(self, messages, **kw):
         assert kw["structured"] and self.config.model_id == FLASH_LATEST
-        return response([["met", "supported", 1]] * 7 + [["missing", "missing", 0]])
+        rows = [["met", "supported", 1]] * 8
+        rows[4] = ["partial", "incomplete", 2]
+        return response(rows)
 
     monkeypatch.setattr(sample.NeoFlowChat, "complete", complete)
     assert asyncio.run(sample.execute("2026-11"))["candidates"] == 0
@@ -116,6 +360,10 @@ def test_approved_real_flow_with_synthetic_transport(data, monkeypatch):
         assert parts["rd-month/2026-11"]["scoredDocumentCount"] == 1
         legacy = bi_export._latest_review_subquery({"a"})
         assert bi_export._review_qualities_by_month(db, legacy)["2026-11"]["averageAiScore"] == 95
+        from app import main, metrics
+        results = main.reviews_list(verdict="", month="2026-11", offset=0, limit=10, db=db)
+        assert results["items"][0]["upload_month"] == "2026-11"
+        assert metrics._latest_review_scores_by_period(db, "month", "2026") == {"2026-11": (95, 1)}
         db.add(ReviewInstance(review_instance_id="next", node_id="a", ai_score=90, verdict="pass",
                               review_scope="full_content", created_at=datetime(2040, 1, 1, tzinfo=timezone.utc)))
         db.flush()

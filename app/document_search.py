@@ -244,7 +244,7 @@ def search(db, *, query, kind, workspace_id, folder, year, month, day, date_from
             historical[row.node_id, row.workspace_id] = row
     creators = {row.creator_user_id for row in historical.values() if row.creator_user_id}
     names = dict(db.execute(select(EmployeeMap.user_id, EmployeeMap.name).where(EmployeeMap.user_id.in_(creators))).all()) if creators else {}
-    ranked = select(ReviewInstance.node_id, ReviewInstance.ai_score,
+    ranked = select(ReviewInstance.node_id, ReviewInstance.formal_score.label("ai_score"),
                     func.row_number().over(partition_by=ReviewInstance.node_id,
                         order_by=(ReviewInstance.created_at.desc(), ReviewInstance.review_instance_id.desc())).label("rank"))\
         .where(ReviewInstance.node_id.in_(ids), ReviewInstance.review_scope == "full_content").subquery()

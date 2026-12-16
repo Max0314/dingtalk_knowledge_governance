@@ -16,7 +16,7 @@ from .bi_snapshot import CST, SnapshotUnavailable, local_day
 from .config import get_settings
 from .db import Document, HistoricalFileNode, ReviewInstance, Workspace, utcnow
 from .metrics import primary_snapshot_id
-from .rd_review_rubric import SAMPLE_TRIGGER, SAMPLE_VERSION
+from .rd_review_rubric import SAMPLE_TRIGGER, UPLOAD_MONTH_VERSIONS
 
 _installed = False
 WATCHED = {"workspace_id", "source_creator_key", "source_creator_kind", "uploader_key", "source_created_at",
@@ -126,7 +126,7 @@ def _projection_rows(db, ids, baseline):
     baseline_kind = (b.definition or {}).get("creator_identity_kind", "unknown") if b else "unknown"
     if baseline_kind not in {"user_id", "union_id"}:
         baseline_kind = "unknown"
-    ranked = select(ReviewInstance.node_id, ReviewInstance.ai_score, ReviewInstance.verdict, ReviewInstance.created_at,
+    ranked = select(ReviewInstance.node_id, ReviewInstance.formal_score.label("ai_score"), ReviewInstance.verdict, ReviewInstance.created_at,
                     ReviewInstance.trigger, ReviewInstance.rule_version, ReviewInstance.rule_config_ref,
                     func.row_number().over(partition_by=ReviewInstance.node_id, order_by=(ReviewInstance.created_at.desc(), ReviewInstance.review_instance_id.desc())).label("rn"))
     ranked = ranked.where(ReviewInstance.node_id.in_(ids), ReviewInstance.review_scope == "full_content").subquery()
@@ -158,7 +158,7 @@ def _projection_rows(db, ids, baseline):
                 fields[key] = 1
             when = q.created_at.replace(tzinfo=q.created_at.tzinfo or timezone.utc).astimezone(CST)
             month = when.strftime("%Y-%m")
-            if q.trigger == SAMPLE_TRIGGER and q.rule_version == SAMPLE_VERSION:
+            if q.trigger == SAMPLE_TRIGGER and q.rule_version in UPLOAD_MONTH_VERSIONS:
                 # The immutable reference freezes the verified CST upload cohort, not the review date.
                 month = q.rule_config_ref.split("/", 1)[0]
                 if not local_day(month + "-01"):

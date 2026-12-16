@@ -19,7 +19,9 @@ def local(tmp_path, monkeypatch):
     bind = create_engine('sqlite:///' + str(tmp_path/'metrics.db'))
     Base.metadata.create_all(bind)
     sessions = sessionmaker(bind=bind, autoflush=False)
-    s = Settings(_env_file=None, metadata_only=True, content_extract_enabled=False)
+    # Other API tests set KG_DEMO_MODE during collection. These cases need the
+    # production upload-day and effective-score projections even in a shared run.
+    s = Settings(_env_file=None, demo_mode=False, metadata_only=True, content_extract_enabled=False)
     for module in (metrics, page_metrics, bi_projection):
         monkeypatch.setattr(module, 'get_settings', lambda: s)
     bi_projection.install_change_hooks()

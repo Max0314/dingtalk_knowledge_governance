@@ -9,6 +9,7 @@ from sqlalchemy.dialects.mysql import DATETIME as MySQLDateTime
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 from .config import get_settings
+from .rd_review_rubric import HELD_SCORE_VERSIONS, SAMPLE_TRIGGER, UPLOAD_MONTH_VERSIONS
 
 
 def utcnow() -> datetime:
@@ -156,7 +157,8 @@ class Document(ByteSize, Base):
 
 class ReviewInstance(Base):
     __tablename__ = "review_instances"
-    __table_args__ = (Index("ix_review_instances_node_created", "node_id", "created_at"),)
+    __table_args__ = (Index("ix_review_instances_node_created", "node_id", "created_at"),
+                      Index("ix_review_instances_fingerprint_scope", "content_fingerprint", "review_scope"))
     review_instance_id: Mapped[str] = mapped_column(id_string(64), primary_key=True)
     node_id: Mapped[str] = mapped_column(ForeignKey("documents.node_id"), index=True)
     ai_score: Mapped[float] = mapped_column(Float)
@@ -181,6 +183,29 @@ class ReviewInstance(Base):
     content_note: Mapped[str] = mapped_column(String(64), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     document: Mapped[Document] = relationship(back_populates="reviews")
+
+    @hybrid_property
+    def formal_score(self):
+        if self.trigger == SAMPLE_TRIGGER and self.rule_version in HELD_SCORE_VERSIONS and self.verdict == "manual_review":
+            return None
+        return self.ai_score
+
+    @formal_score.expression
+    def formal_score(cls):
+        held = ((cls.trigger == SAMPLE_TRIGGER) & cls.rule_version.in_(HELD_SCORE_VERSIONS)
+                & (cls.verdict == "manual_review"))
+        return case((held, None), else_=cls.ai_score)
+
+    @hybrid_property
+    def sample_month(self):
+        if self.trigger == SAMPLE_TRIGGER and self.rule_version in UPLOAD_MONTH_VERSIONS:
+            return self.rule_config_ref[:7]
+        return None
+
+    @sample_month.expression
+    def sample_month(cls):
+        sample = (cls.trigger == SAMPLE_TRIGGER) & cls.rule_version.in_(UPLOAD_MONTH_VERSIONS)
+        return case((sample, func.substr(cls.rule_config_ref, 1, 7)))
 
 
 class ReviewDecision(Base):
@@ -697,6 +722,8 @@ def init_db(max_attempts: int = 30, retry_delay: float = 2.0) -> None:
 # create_all only creates missing tables; columns added to an existing model
 # need an explicit ALTER. Keep this list tiny and append-only.
 EXTRA_COLUMNS = {
+    "kg_rd_pilot_calls": {"sample_department": "VARCHAR(256) NOT NULL DEFAULT ''",
+                          "sample_fingerprint": "VARCHAR(64) NULL"},
     "employee_org_month_cache": {"employee_name": "VARCHAR(128) NOT NULL DEFAULT ''", "details_ready": "BOOLEAN NOT NULL DEFAULT 0"},
     "review_jobs": {"lease_until": "DATETIME NULL"},
     "review_instances": {"rule_config_ref": "VARCHAR(160) NOT NULL DEFAULT ''",
@@ -734,8 +761,12 @@ EXTRA_COLUMNS = {
 
 
 EXTRA_INDEXES = {
+    "kg_rd_pilot_calls": {
+        "ux_rd_official_fingerprint": "CREATE UNIQUE INDEX ux_rd_official_fingerprint ON kg_rd_pilot_calls (sample_fingerprint)",
+    },
     "review_instances": {
         "ix_review_instances_node_created": "CREATE INDEX ix_review_instances_node_created ON review_instances (node_id, created_at)",
+        "ix_review_instances_fingerprint_scope": "CREATE INDEX ix_review_instances_fingerprint_scope ON review_instances (content_fingerprint, review_scope)",
     },
     "historical_file_nodes": {
         "ix_hfn_file_page_cover": "CREATE INDEX ix_hfn_file_page_cover ON historical_file_nodes (snapshot_id, node_type, source_created_at, node_id, workspace_id)",

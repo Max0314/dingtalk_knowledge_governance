@@ -35,3 +35,16 @@ test('review details escape model-generated findings and document metadata',asyn
   await vm.runInContext("documentDetail('synthetic')",context);
   assert.ok(!/<(?:img|svg|iframe|script)\b/.test(output));assert.ok(output.includes('&lt;iframe'));
 });
+test('held reviews show evidence and no numeric score in document details or history',async()=>{
+  const context=helpers();let output='';
+  const review={review_instance_id:'synthetic',ai_score:null,verdict:'manual_review',review_scope:'full_content',
+    dimensions:{check_1:{label:'范围',cap:20,deduction:0,applicable_points:85,findings:[]},
+      check_4:{label:'条件',cap:0,deduction:0,reason:'inapplicable',position:2,findings:[]}}};
+  Object.assign(context,{navAbort:null,ensureCurrentNav:()=>{},api:async()=>({name:'Synthetic',node_id:'synthetic',
+    workspace_id:'synthetic',reviews:[review],latest_review:review}),shell:(title,sub,body)=>{output=body},
+    document:{querySelector:()=>({})}});
+  vm.runInContext(source.slice(source.indexOf('async function documentDetail('),source.indexOf('async function workspaces(')),context);
+  await vm.runInContext("documentDetail('synthetic')",context);
+  assert.match(output,/待复核/);assert.match(output,/不计入均分/);assert.match(output,/不适用/);
+  assert.match(output,/依据段落 2/);assert.doesNotMatch(output,/null|\/100|NaN/);
+});

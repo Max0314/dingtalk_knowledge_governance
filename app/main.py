@@ -240,7 +240,8 @@ def dashboard(db: Session = Depends(db_session)):
     else:
         ranked = (
             select(
-                ReviewInstance.ai_score.label("ai_score"),
+                ReviewInstance.formal_score.label("ai_score"),
+                ReviewInstance.sample_month.label("sample_month"),
                 ReviewInstance.created_at.label("created_at"),
                 func.row_number().over(partition_by=ReviewInstance.node_id,
                                        order_by=ReviewInstance.created_at.desc()).label("rank"),
@@ -250,12 +251,14 @@ def dashboard(db: Session = Depends(db_session)):
             .where(Workspace.is_active.is_(True))
             .subquery()
         )
-        latest = select(ranked.c.ai_score, ranked.c.created_at).where(ranked.c.rank == 1).subquery()
+        latest = select(ranked.c.ai_score, ranked.c.created_at, ranked.c.sample_month).where(ranked.c.rank == 1).subquery()
+        current_month = now.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m")
         average, month_average = db.execute(select(
             func.avg(latest.c.ai_score),
             # AVG skips NULLs, so the CASE narrows the same population to this month.
-            func.avg(case((and_(latest.c.created_at >= month_start,
-                                latest.c.created_at < next_month), latest.c.ai_score))),
+            func.avg(case((or_(latest.c.sample_month == current_month,
+                               and_(latest.c.sample_month.is_(None), latest.c.created_at >= month_start,
+                                    latest.c.created_at < next_month)), latest.c.ai_score))),
         )).one()
     month_row = next((row for row in increments["rows"] if row["month"] == now.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m")), None)
     # The snapshot-frozen org note dates from the personal-authorization era
@@ -642,7 +645,7 @@ def files_unified(workspace_id: str = "", folder: str = "", query: str = "",
             "created_at": r.created_at, "source": "live" if doc else "baseline",
             "uploader_name": (doc.uploader_name if doc and doc.uploader_name else (person.name if person else "")),
             "department_name": (doc.department_name if doc and doc.department_name else (person.department_name if person else "")),
-            "ai_score": round(rv.ai_score, 1) if rv else None,
+            "ai_score": round(rv.formal_score, 1) if rv and rv.formal_score is not None else None,
             "verdict": rv.verdict if rv else "",
             "has_detail": doc is not None,
         })
@@ -724,7 +727,7 @@ async def notification_test(payload: NotifyTestRequest):
 
 
 @app.get("/api/v1/reviews")
-def reviews_list(verdict: str = Query(default="", pattern="^$|^(pass|return)$"),
+def reviews_list(verdict: str = Query(default="", pattern="^$|^(pass|return|manual_review)$"),
                  query: str = "", department: str = "", uploader: str = "",
                  month: str = Query(default="", pattern=r"^$|^\d{4}-(0[1-9]|1[0-2])$"),
                  offset: int = Query(default=0, ge=0),
@@ -735,7 +738,7 @@ def reviews_list(verdict: str = Query(default="", pattern="^$|^(pass|return)$"),
     if query:
         stmt = stmt.where(Document.name.contains(query))
     if month:  # 文档业务入库月，不是评审实例创建月
-        stmt = stmt.where(Document.source_created_at.startswith(month))
+        stmt = stmt.where(func.coalesce(ReviewInstance.sample_month, func.substr(Document.source_created_at, 1, 7)) == month)
     if department:  # 知识库归属部门
         stmt = stmt.where(Document.workspace_id.in_(
             select(Workspace.workspace_id).where(Workspace.owner_department_name.contains(department))))
@@ -746,8 +749,9 @@ def reviews_list(verdict: str = Query(default="", pattern="^$|^(pass|return)$"),
     return {"total": total, "offset": offset, "limit": limit,
             "items": [{"review_instance_id": r.review_instance_id, "node_id": d.node_id, "document_name": d.name,
                        "workspace_id": d.workspace_id, "uploader_name": d.uploader_name,
-                       "department_name": d.department_name, "ai_score": round(r.ai_score, 1),
+                       "department_name": d.department_name, "ai_score": round(r.formal_score, 1) if r.formal_score is not None else None,
                        "document_created_at": d.source_created_at,
+                       "upload_month": r.sample_month or (d.source_created_at or "")[:7],
                        "verdict": r.verdict, "genre": r.genre, "tier": r.tier, "review_scope": r.review_scope, "trigger": r.trigger,
                        "rule_version": r.rule_version, "rule_config_ref": r.rule_config_ref,
                        "created_at": r.created_at.isoformat() if r.created_at else None}

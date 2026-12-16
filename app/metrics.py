@@ -266,7 +266,8 @@ def _latest_review_scores_by_period(db: Session, level: str, year: str = "", mon
     latest_reviews = (
         select(
             ReviewInstance.node_id.label("node_id"),
-            ReviewInstance.ai_score.label("ai_score"),
+            ReviewInstance.formal_score.label("ai_score"),
+            ReviewInstance.sample_month.label("sample_month"),
             func.row_number().over(
                 partition_by=ReviewInstance.node_id,
                 order_by=(ReviewInstance.created_at.desc(),
@@ -275,18 +276,21 @@ def _latest_review_scores_by_period(db: Session, level: str, year: str = "", mon
         )
         .subquery()
     )
-    period = func.substr(Document.source_created_at, 1, period_length)
+    source = (Document.source_created_at if level == "day"
+              else func.coalesce(latest_reviews.c.sample_month, Document.source_created_at))
+    period = func.substr(source, 1, period_length)
     conditions = [
         latest_reviews.c.rank == 1,
+        latest_reviews.c.ai_score.is_not(None),
         Document.is_folder.is_(False),
         Document.is_deleted.is_(False),
         Workspace.is_active.is_(True),
-        func.length(Document.source_created_at) >= period_length,
+        func.length(source) >= period_length,
     ]
     if month:
-        conditions.append(Document.source_created_at.like(f"{month}%"))
+        conditions.append(source.like(f"{month}%"))
     elif year:
-        conditions.append(Document.source_created_at.like(f"{year}%"))
+        conditions.append(source.like(f"{year}%"))
     if creators is not None:
         conditions.append(Document.uploader_key.in_(creators))
     if workspace_ids is not None:

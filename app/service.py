@@ -106,7 +106,7 @@ def is_robot_uploader(settings: Settings, *identifiers: str) -> bool:
 
 
 def review_dict(review: ReviewInstance, rerun_count: int = 0) -> dict:
-    return {"review_instance_id": review.review_instance_id, "node_id": review.node_id, "ai_score": round(review.ai_score, 1), "verdict": review.verdict, "genre": review.genre, "genre_source": review.genre_source, "tier": review.tier, "review_scope": review.review_scope, "content_note": review.content_note, "rule_version": review.rule_version, "rule_config_ref": review.rule_config_ref, "model_config_version": review.model_config_version, "trigger": review.trigger, "dimensions": review.dimensions, "findings": review.findings, "created_at": iso(review.created_at), "rerun_count": rerun_count}
+    return {"review_instance_id": review.review_instance_id, "node_id": review.node_id, "ai_score": round(review.formal_score, 1) if review.formal_score is not None else None, "verdict": review.verdict, "genre": review.genre, "genre_source": review.genre_source, "tier": review.tier, "review_scope": review.review_scope, "content_note": review.content_note, "rule_version": review.rule_version, "rule_config_ref": review.rule_config_ref, "model_config_version": review.model_config_version, "trigger": review.trigger, "dimensions": review.dimensions, "findings": review.findings, "created_at": iso(review.created_at), "rerun_count": rerun_count}
 
 
 def document_dict(doc: Document, review: ReviewInstance | None = None, rerun_count: int = 0) -> dict:

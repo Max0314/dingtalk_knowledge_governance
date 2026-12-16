@@ -19,7 +19,6 @@ from sqlalchemy.orm import Session
 from . import metrics
 from .config import Settings, get_settings
 from .db import Document, EmployeeMap, ReviewInstance, UploaderMonthStat, Workspace
-from .rd_review_rubric import SAMPLE_TRIGGER, SAMPLE_VERSION
 from .service import review_excluded_levels, workspace_level, workspace_name_is_ignored
 
 
@@ -244,11 +243,9 @@ def _latest_review_subquery(eligible_workspace_ids: set[str]):
     ranked = (
         select(
             ReviewInstance.node_id.label("node_id"),
-            ReviewInstance.ai_score.label("ai_score"),
+            ReviewInstance.formal_score.label("ai_score"),
             ReviewInstance.verdict.label("verdict"),
-            case(((ReviewInstance.trigger == SAMPLE_TRIGGER) & (ReviewInstance.rule_version == SAMPLE_VERSION),
-                  func.substr(ReviewInstance.rule_config_ref, 1, 7)),
-                 else_=func.substr(ReviewInstance.created_at, 1, 7)).label("quality_month"),
+            func.coalesce(ReviewInstance.sample_month, func.substr(ReviewInstance.created_at, 1, 7)).label("quality_month"),
             Document.workspace_id.label("workspace_id"),
             Document.uploader_key.label("uploader_key"),
             func.row_number().over(
@@ -274,7 +271,7 @@ def _latest_review_subquery(eligible_workspace_ids: set[str]):
         ranked.c.quality_month,
         ranked.c.workspace_id,
         ranked.c.uploader_key,
-    ).where(ranked.c.rank == 1).subquery()
+    ).where(ranked.c.rank == 1, ranked.c.ai_score.is_not(None)).subquery()
 
 
 def _quality_columns(latest):

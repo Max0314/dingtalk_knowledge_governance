@@ -82,11 +82,15 @@ class RDPilotResult(Base):
 
 class RDPilotCall(Base):
     __tablename__ = "kg_rd_pilot_calls"
-    __table_args__ = (Index("ix_kg_rd_pilot_calls_batch", "batch_id", "created_at"), Index("ix_kg_rd_pilot_calls_created", "created_at"))
+    __table_args__ = (Index("ix_kg_rd_pilot_calls_batch", "batch_id", "created_at"),
+                      Index("ix_kg_rd_pilot_calls_created", "created_at"),
+                      Index("ux_rd_official_fingerprint", "sample_fingerprint", unique=True))
     sample_id: Mapped[str] = mapped_column(id_string(36), primary_key=True)
     variant: Mapped[str] = mapped_column(String(8), primary_key=True)
     attempt: Mapped[int] = mapped_column(Integer, primary_key=True)
     batch_id: Mapped[str] = mapped_column(id_string(36), index=True)
+    sample_department: Mapped[str] = mapped_column(String(256), default="", server_default="")
+    sample_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     state: Mapped[str] = mapped_column(String(24))
     reserved: Mapped[int] = mapped_column(Integer)
     input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)

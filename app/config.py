@@ -194,6 +194,8 @@ class Settings(BaseSettings):
     # A bounded, isolated run uses its own flag. General review remains paused.
     rd_pilot_execute: bool = False
     rd_sample_execute: bool = False
+    rd_sample_expand_20: int = Field(default=100, ge=20)
+    rd_sample_expand_30: int = Field(default=300, ge=30)
     rd_pilot_monthly_token_cap: int = Field(default=600000, ge=7000, le=2_000_000)
     # Union ids allowed to operate model configs and diagnostics when auth is
     # on. Empty denies everyone (fail closed); local dev with auth off is open.
@@ -206,6 +208,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_metadata_mode(self):
+        if self.rd_sample_expand_30 <= self.rd_sample_expand_20:
+            raise ValueError("rd_sample_expand_30 must exceed rd_sample_expand_20")
         if self.metadata_only and any((self.review_enabled, self.notify_enabled, self.stream_enabled,
                                        self.model_allow_content_transfer, self.content_extract_enabled)):
             raise ValueError("metadata-only mode requires review, notification, stream and content processing disabled")
