@@ -515,8 +515,8 @@ function docScopeClear(){return {ws:'',wsName:'',folder:'',folderName:'',owner:'
 
 function openSearchFolder(filters,ws,name,trail){
   const folder=trail.at(-1);
-  searchRoute(filters,{ws,wsName:name,folder:folder?.node_id||'',folderName:folder?.name||'',query:'',kind:'all'},
-    {resultAnchor:true,folderTrail:trail,folderBack:location.hash});
+  searchRoute(filters,{ws,wsName:name,folder:folder?.node_id||'(根目录)',folderName:folder?.name||'根目录',query:'',ext:'',kind:'all'},
+    {resultAnchor:true,folderTrail:trail,folderBack:(filters.folder&&history.state?.folderBack)||location.hash});
 }
 
 function searchPath(item){
@@ -544,15 +544,24 @@ function showSearchPreview(item,button){
   dialog.showModal();
 }
 
-function searchResultMarkup(items){
+function searchHighlight(text,query){
+  const value=String(text||'');
+  if(!query)return esc(value);
+  const index=value.toLowerCase().indexOf(query.toLowerCase());
+  if(index<0)return esc(value);
+  return esc(value.slice(0,index))+'<mark>'+esc(value.slice(index,index+query.length))+'</mark>'+esc(value.slice(index+query.length));
+}
+
+function searchResultMarkup(items,filters={}){
   return `<ol class="kg-search-list">${items.map((item,index)=>{
     const link=item.url&&safeLink(item.url);
-    const path=Array.isArray(item.path)&&item.path.length?item.path.map((part,depth)=>`<span aria-hidden="true">›</span><button type="button" data-result-index="${index}" data-parent-depth="${depth}">${esc(part.name)}</button>`).join(''):
+    const path=Array.isArray(item.path)&&item.path.length?item.path.map((part,depth)=>`<span aria-hidden="true">›</span><button type="button" data-result-index="${index}" data-parent-depth="${depth}">${searchHighlight(part.name,item.matched_fields?.includes("path")?filters.query:"")}</button>`).join(''):
       ` <span aria-hidden="true">›</span> <span>${esc(searchPath(item))}</span>`;
     return `<li class="kg-search-result"><span class="kg-result-icon ${item.kind==='folder'?'folder':''}" aria-hidden="true">${item.kind==='folder'?'▰':'▤'}</span><div class="kg-result-title">
-      <button class="kg-result-open" type="button" data-open-item="${index}">${esc(item.name)}</button>
+      <button class="kg-result-open" type="button" data-open-item="${index}">${searchHighlight(item.name,item.matched_fields?.includes('name')?filters.query:'')}</button>
+      ${item.matched_fields?.includes('path')?'<span class="kg-hit-label">路径命中</span>':''}
       <div class="kg-result-path"><button type="button" data-result-index="${index}" data-parent-depth="-1">${esc(item.workspace_name)}</button>${path}</div>
-    </div><div class="kg-result-meta"><span>${item.kind==='folder'?'文件夹':esc(item.extension||'文档')}</span><span>${fmt(item.created_day)}</span>${item.uploader_name?`<span>${esc(item.uploader_name)}</span>`:''}</div>
+    </div><div class="kg-result-meta"><span>${item.kind==='folder'?'文件夹':esc(item.extension||'文档')}</span><span>${filters.sort==='updated'&&item.updated_day?'更新 '+fmt(item.updated_day):fmt(item.created_day)}</span>${item.uploader_name?`<span>${esc(item.uploader_name)}</span>`:''}</div>
     ${link&&link!=='#'?`<a class="secondary kg-quiet kg-result-external" href="${link}" target="_blank" rel="noopener noreferrer" title="在新网办公中打开">打开 ↗</a>`:''}</li>`;
   }).join('')}</ol>`;
 }
@@ -562,7 +571,7 @@ function searchResultRows(data,filters){
   if(!host)return;
   const items=data.items;
   const actionFilters=[filters.ws||filters.owner||filters.scope||workspaceLevelMask(filters.levels,null)!==null,searchDateLabel(filters)];
-  host.innerHTML=items.length?searchResultMarkup(items):`<div class="kg-search-empty"><h3>没有找到匹配结果</h3><p>${filters.cursor?'这一页已没有记录，可以返回第一页。':'可试试更短的关键词，或放宽当前范围。'}</p><div>
+  host.innerHTML=items.length?searchResultMarkup(items,filters):`<div class="kg-search-empty"><h3>没有找到匹配结果</h3><p>${filters.cursor?'这一页已没有记录，可以返回第一页。':'可试试更短的关键词，或放宽当前范围。'}</p><div>
     ${actionFilters[1]?'<button type="button" class="secondary" data-search-relax="date">清除时间</button>':''}
     ${actionFilters[0]?'<button type="button" class="secondary" data-search-relax="scope">扩大到全部知识库</button>':''}
     ${filters.cursor?'<button type="button" class="secondary" data-search-relax="page">返回第一页</button>':''}</div></div>`;
@@ -593,11 +602,11 @@ function searchFolderContext(data,f){
   const host=document.querySelector('#kg-search-location');
   const saved=history.state?.folderTrail;
   const known=saved?.at(-1)?.node_id===f.folder?saved:data.items.find(item=>item.path?.at(-1)?.node_id===f.folder)?.path;
-  const trail=f.folder?(known||[{node_id:f.folder,name:f.folderName||'当前目录'}]):[];
+  const trail=f.folder&&f.folder!=='(根目录)'?(known||[{node_id:f.folder,name:f.folderName||'当前目录'}]):[];
   const back=history.state?.folderBack;
   host.hidden=!f.folder;
   host.innerHTML=f.folder?`<nav class="kg-breadcrumb" aria-label="当前目录路径">
-    <button type="button" data-folder-level="0">${esc(f.wsName||state.coverageNames[f.ws]||'知识库')}</button>
+    <button type="button" data-folder-level="0" ${trail.length?'':'disabled'}>${esc(f.wsName||state.coverageNames[f.ws]||'知识库')}</button>
     ${trail.map((part,idx)=>`<span aria-hidden="true">›</span>${idx===trail.length-1?`<span aria-current="location">${esc(part.name)}</span>`:`<button type="button" data-folder-level="${idx+1}">${esc(part.name)}</button>`}`).join('')}
     </nav><small>当前目录直属内容</small>
     ${/^#\/documents(?:\?|$)/.test(back||'')?'<button type="button" class="kg-inline-link" id="kg-folder-back">← 返回原结果</button>':''}`:'';
@@ -611,7 +620,7 @@ function searchFolderContext(data,f){
 
 async function blSearch(f=Object.fromEntries(routeParams())){
   f.kind=['all','file','folder'].includes(f.kind)?f.kind:'all';
-  const params=new URLSearchParams({query:f.query||'',kind:f.kind||'all',workspace_id:f.ws||'',folder:f.folder||'',
+  const params=new URLSearchParams({query:f.query||'',match:f.match||'name',sort:f.sort||'relevance',extension:f.ext||'',kind:f.kind||'all',workspace_id:f.ws||'',folder:f.folder||'',
     owner:f.owner||'',year:f.year||'',month:f.month||'',day:f.day||'',date_from:f.dateFrom||'',date_to:f.dateTo||'',scope:f.scope||'',
     uploader_department:f.dept||'',biz_group:f.group||'',employee:f.employee||'',uploader:f.uploader||'',cursor:f.cursor||'',previous:f.previous||'false'});
   const levels=workspaceLevelMask(f.levels,null);
@@ -642,7 +651,7 @@ async function blSearch(f=Object.fromEntries(routeParams())){
 function documentFilterChips(f){
   const dateLabel=searchDateLabel(f),presetLabel=({current:'本月',previous:'上月',recent:'近 30 天'})[f.when];
   const levels=workspaceLevelMask(f.levels,null);
-  const chips=[f.query&&filterChip(`关键词 · ${f.query}`,'query'),f.scope&&filterChip('研发七部门所属库','scope'),
+  const chips=[f.query&&filterChip(`${({both:'名称或路径',path:'目录路径'})[f.match]||'名称'} · ${f.query}`,'query'),f.ext&&filterChip(f.ext.toUpperCase(),'ext'),f.scope&&filterChip('研发七部门所属库','scope'),
     levels!==null&&filterChip(`库等级 · ${workspaceLevelSummary(levels)}`,'levels'),
     f.ws&&filterChip(f.wsName||'所选知识库','ws,wsName,folder,folderName'),f.folder&&filterChip(`目录 · ${f.folderName||'所选目录'}`,'folder,folderName'),
     f.owner&&filterChip(`库归属 · ${f.owner}`,'owner'),dateLabel&&filterChip(presetLabel?`${presetLabel} · ${dateLabel}`:dateLabel,'year,month,day,dateFrom,dateTo,when'),
@@ -655,12 +664,19 @@ function documentFilters(f){
   const kindLabels={all:'全部',file:'文件',folder:'文件夹'},dateLabel=searchDateLabel(f);
   const preset=['current','previous','recent'].includes(f.when)?f.when:f.dateFrom||f.dateTo?'custom':dateLabel?'inherited':'all';
   return `<form id="kg-search-form">
-      <div class="kg-search-entry"><label><span>文档或文件夹名称</span><input class="input" name="query" type="search" maxlength="140" value="${esc(f.query||'')}" placeholder="输入名称关键词"></label>
+      <div class="kg-match-mode" role="group" aria-label="匹配位置">
+        ${Object.entries({name:'名称',path:'目录路径',both:'名称或路径'}).map(([k,title])=>
+        `<label><input type="radio" name="match" value="${k}" ${(f.match||'name')===k?'checked':''}><span>${title}</span></label>`).join('')}
+      </div>
+      <div class="kg-search-entry"><label><input aria-label="检索关键词" class="input" name="query" type="search" maxlength="140" value="${esc(f.query||'')}" placeholder="输入关键词，例如固件升级"></label>
         <button type="submit" class="primary">搜索</button></div>
       <div class="kg-search-bar"><div class="kg-plot-switch" aria-label="结果类型">${Object.entries(kindLabels).map(([kind,name])=>`<button type="button" data-search-kind="${kind}" aria-pressed="${f.kind===kind}">${name}</button>`).join('')}</div>
         <label class="kg-search-field">知识库<select class="input" id="bl-ws" name="workspace"><option value="">全部知识库</option>${f.ws?`<option value="${esc(f.ws)}" selected>${esc(f.wsName||'所选知识库')}</option>`:''}</select></label>
         <label class="kg-search-field">创建时间<select class="input" name="period"><option value="all" ${preset==='all'?'selected':''}>不限时间</option><option value="current" ${preset==='current'?'selected':''}>本月</option>
           <option value="previous" ${preset==='previous'?'selected':''}>上月</option><option value="recent" ${preset==='recent'?'selected':''}>近 30 天</option><option value="custom" ${preset==='custom'?'selected':''}>自定义</option>${dateLabel&&preset==='inherited'?`<option value="inherited" selected>${esc(dateLabel)}</option>`:''}</select></label>
+        <label class="kg-search-field">文件格式<select class="input" name="ext"><option value="">不限格式</option>
+          ${['pdf','docx','xlsx','pptx','adoc','md','txt','zip'].map(ext=>`<option value="${ext}" ${f.ext===ext?'selected':''}>${ext==='adoc'?'钉钉文档':ext.toUpperCase()}</option>`).join('')}</select></label>
+        <label class="kg-search-field">关键词排序<select class="input" name="sort">${Object.entries({relevance:'相关度优先',newest:'最近创建',updated:'最近更新'}).map(([id,t])=>`<option value="${id}" ${f.sort===id?'selected':''}>${t}</option>`).join('')}</select></label>
       </div>
       <div id="kg-custom-dates" ${preset==='custom'?'':'hidden'}><label class="kg-search-field">开始日期<input class="input" name="from" type="date" value="${esc(f.dateFrom||'')}"></label><label class="kg-search-field">结束日期<input class="input" name="to" type="date" value="${esc(f.dateTo||'')}"></label></div>
       <details class="kg-more-filters" ${f.owner||f.employee||f.uploader?'open':''}><summary>更多筛选</summary><div class="kg-search-extra">
@@ -674,7 +690,7 @@ function applyDocumentFilters(f){
   const controls=document.querySelector('#kg-doc-filters');
   const currentForm=controls.querySelector('form');
   const previous=state.searchFormFilters;
-  const keys=['query','ws','wsName','year','month','day','dateFrom','dateTo','when','owner','employee','personLabel','uploader'];
+  const keys=['query','match','sort','ext','ws','wsName','year','month','day','dateFrom','dateTo','when','owner','employee','personLabel','uploader'];
   if(!currentForm||!previous||keys.some(key=>(f[key]||'')!==(previous[key]||''))){
     const oldFocus=document.activeElement,focusName=currentForm?.contains(oldFocus)?oldFocus.name:'';
     const open=currentForm?.querySelector('details').open;
@@ -698,7 +714,11 @@ function applyDocumentFilters(f){
 function bindDocumentForm(form,f){
   const uploader=form.querySelector('#fl-up'),output=form.querySelector('#kg-uploader-matches');
   let chosenEmployee=f.employee||'',chosenLabel=f.personLabel||'',choicesRequest=null;
-  function submit(){
+  let composing=false;
+  form.elements.query.oncompositionstart=()=>{composing=true};
+  form.elements.query.oncompositionend=()=>{composing=false};
+  function submit(kind){
+    if(composing)return;
     const current=state.bl||f;
     const fields=form.elements,locationId=fields.workspace.value;
     const period=searchPeriod(current,fields.period.value);
@@ -706,14 +726,21 @@ function bindDocumentForm(form,f){
     if(period.dateFrom&&period.dateTo&&period.dateFrom>period.dateTo){toast('结束日期不能早于开始日期');return}
     const changed=locationId!==(current.ws||'');
     const typed=uploader.value.trim();
-    searchRoute(current,{...period,query:fields.query.value.trim(),ws:locationId,wsName:locationId?fields.workspace.selectedOptions[0]?.textContent:'',
+    searchRoute(current,{...period,kind:kind||current.kind||'all',match:fields.match.value,sort:fields.sort.value,
+      ext:kind==='folder'?'':fields.ext.value,query:fields.query.value.trim(),ws:locationId,wsName:locationId?fields.workspace.selectedOptions[0]?.textContent:'',
       folder:changed?'':current.folder,folderName:changed?'':current.folderName,owner:fields.owner.value,employee:chosenEmployee,
       personLabel:chosenLabel,uploader:chosenEmployee?'':typed});
   }
   form.onsubmit=event=>{event.preventDefault();submit()};
+  form.elements.sort.onchange=()=>{if(form.elements.query.value.trim())submit()};
+  form.elements.ext.onchange=()=>submit(form.elements.ext.value&&state.bl?.kind==='folder'?'file':undefined);
+  form.querySelectorAll('[name="match"]').forEach(radio=>radio.onchange=()=>{
+    form.elements.query.placeholder=radio.value==='path'?'例如 产品资料/固件升级':'输入关键词，例如固件升级';
+    if(form.elements.query.value.trim())submit();else form.elements.query.focus();
+  });
   form.querySelectorAll('[data-search-kind]').forEach(button=>button.onclick=()=>{
     const current=state.bl||f;
-    if(current.kind!==button.dataset.searchKind)searchRoute(current,{kind:button.dataset.searchKind});
+    if(current.kind!==button.dataset.searchKind)submit(button.dataset.searchKind);
   });
   form.elements.period.onchange=()=>{form.querySelector('#kg-custom-dates').hidden=form.elements.period.value!=='custom'};
   uploader.oninput=()=>{chosenEmployee='';chosenLabel='';choicesRequest?.abort();output.replaceChildren()};
@@ -745,7 +772,7 @@ async function documents({local=false}={}){
   if(!local){
     state.bl=null;
     state.searchFormFilters=null;
-    shell('文档检索','搜索名称，沿知识库和目录定位文件。',`
+    shell('文档检索','按名称或所在目录查找，点击路径可进入对应文件夹。',`
       <section class="card kg-search-panel" aria-label="文档筛选"><div id="kg-doc-filters"></div><div id="kg-document-chips"></div></section>
       <section class="card kg-panel kg-search-results" id="kg-search-results"><div class="kg-panel-heading"><h2>检索结果</h2><p id="kg-search-count" aria-live="polite"></p></div><div id="kg-search-location" hidden></div><div id="bl-results"></div></section>
       <p class="kg-explorer-feedback" id="kg-search-feedback" role="status" hidden></p>

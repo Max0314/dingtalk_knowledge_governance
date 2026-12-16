@@ -134,6 +134,19 @@ async def tick(now):
         calls = (settings.rd_managed_directory_calls + i) // len(months)
         try:
             state = await run_month(month, settings, calls, result)
+            # An optional metadata-only batch *after* scoring, from the same monthly share.
+            if (getattr(settings, "search_repair_spare_enabled", False) and settings.search_index_enabled
+                    and state in ("complete", "idle", "needs_attention") and not result.get("directory_wait")
+                    and calls - result.get("calls", 0) >= 4):
+                from .directory_repair import repair_spare
+                try:
+                    extra = await repair_spare(settings, calls - result.get("calls", 0))
+                    result["spare_repaired"] = extra.get("repaired", 0)
+                    result["calls"] = result.get("calls", 0) + extra.get("calls", 0)
+                    if extra.get("directory_wait"):
+                        result["directory_wait"] = True
+                except Exception:
+                    result["directory_wait"] = True
         except (PilotError, PilotModelError) as exc:
             result["reason"] = exc.code
         except Exception:

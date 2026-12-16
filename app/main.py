@@ -33,8 +33,20 @@ async def lifespan(app: FastAPI):
                 seed_demo(db)
     await run_in_threadpool(initialize)
     read_cache.start()
-    yield
-    read_cache.stop()
+    import threading
+    stop = threading.Event()
+    indexer = None
+    if get_settings().search_index_enabled:
+        from .search_index import run
+        indexer = threading.Thread(target=run, args=(stop,), daemon=True, name="search-index")
+        indexer.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        if indexer:
+            await run_in_threadpool(indexer.join, 4)
+        read_cache.stop()
 
 
 app = FastAPI(title="DingTalk Knowledge Governance", version="1.0.0", lifespan=lifespan)
@@ -655,6 +667,9 @@ def files_unified(workspace_id: str = "", folder: str = "", query: str = "",
 
 @app.get("/api/v1/search/nodes")
 def search_nodes(query: str = Query(default="", max_length=140),
+                 match: str = Query(default="name", pattern=r"^(name|path|both)$"),
+                 sort: str = Query(default="newest", pattern=r"^(newest|updated|relevance)$"),
+                 extension: str = Query(default="", pattern=r"^[a-zA-Z0-9]{0,16}$"),
                  kind: str = Query(default="all", pattern=r"^(all|file|folder)$"),
                  workspace_id: str = Query(default="", max_length=128), folder: str = Query(default="", max_length=128),
                  year: str = Query(default="", pattern=r"^$|^\d{4}$"),
@@ -673,7 +688,8 @@ def search_nodes(query: str = Query(default="", max_length=140),
     return search(db, query=query.strip(), kind=kind, workspace_id=workspace_id, folder=folder,
                   year=year, month=month, day=day, date_from=date_from, date_to=date_to, scope=scope,
                   owner=owner, uploader_department=uploader_department, biz_group=biz_group, employee=employee,
-                  uploader=uploader.strip(), cursor=cursor, previous=previous, limit=limit, levels=levels)
+                  uploader=uploader.strip(), cursor=cursor, previous=previous, limit=limit, levels=levels,
+                  match=match, sort=sort, extension=extension)
 
 
 @app.get("/api/v1/search/uploaders")
@@ -1566,6 +1582,21 @@ def index(request: Request):
 # The pilot API is authenticated and never serves or receives document text.
 from .rd_review_routes import router as rd_review_router  # noqa: E402
 app.include_router(rd_review_router)
+
+from .connector_access import admin as connector_admin  # noqa: E402
+from .connector_api import router as connector_api  # noqa: E402
+from fastapi.exceptions import RequestValidationError  # noqa: E402
+from fastapi.exception_handlers import request_validation_exception_handler  # noqa: E402
+
+app.include_router(connector_admin)
+app.include_router(connector_api)
+
+
+@app.exception_handler(RequestValidationError)
+async def safe_validation(request: Request, exc: RequestValidationError):
+    if request.url.path.startswith(("/api/open/", "/api/v1/operations/connectors")):
+        return JSONResponse({"detail": "invalid_parameters"}, status_code=422)
+    return await request_validation_exception_handler(request, exc)
 
 # Install only after route registration; auth/mutation/config routes are never cached.
 from . import read_cache  # noqa: E402

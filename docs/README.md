@@ -7,6 +7,7 @@
 | 任务 | 查阅内容 |
 | --- | --- |
 | 看板、检索、下钻 | [统计与检索](performance-resilience.md#看板与检索)、[交互与身份](performance-resilience.md#交互与身份) |
+| 开放检索、应用授权、目录修复 | [接入说明与本地预览](connector-api.md)、[OpenAPI 定义](knowledge-search-v1.openapi.json) |
 | 查询性能、缓存 | [目标与边界](performance-resilience.md#目标与边界)、[读取路径](performance-resilience.md#读取路径)、[诊断](performance-resilience.md#页面诊断) |
 | 采集、限流、断点 | [增量与校准](performance-resilience.md#采集与统计发布)、[额度与校准配置](deployment-guide.md#六-调用预算与月度校准保护) |
 | 生产变更、故障恢复 | [部署与运维](deployment-guide.md)分首次部署、升级、启用、验收、回滚与恢复。按获批版本和运行模式操作 |

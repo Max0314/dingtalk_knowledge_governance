@@ -4,6 +4,7 @@
 
 | 分类 | 入口 | 风险/前置条件 |
 | --- | --- | --- |
+| 本地检索预览 | `connector_preview.py` | [预览步骤](../docs/connector-api.md#本地试用)。仅监听 127.0.0.1，写本地独立示例库，不启动采集和业务推送 |
 | 发布验收 | `ops_resilience.py` | 本地 HTTP/DB；压测用临时会话；备份含秘密需受控；演练仅专属临时表 |
 | 本地预览 | `dev_server.py` | 开发端口 39027，SQLite 演示，不使用生产凭据 |
 | 运维状态 | `status_brief.py`、`watch_status.py`、`review_detail.py` | 只读，但可能展示人员/文件元数据，不粘贴原始输出 |

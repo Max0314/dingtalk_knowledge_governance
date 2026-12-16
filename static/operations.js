@@ -1,7 +1,7 @@
 'use strict';
 
 function operationsNav(key){
-  return `<nav class="gov-tabs ops-tabs" aria-label="运营设置">${[['diagnostics','运行状态'],['rules','评分规则'],['models','模型配置']].map(([id,t])=>`<a href="#/${id}" ${id===key?'aria-current="page"':''}>${t}</a>`).join('')}</nav>`
+  return `<nav class="gov-tabs ops-tabs" aria-label="运营设置">${[['diagnostics','运行状态'],['rules','评分规则'],['models','模型配置'],['connectors','开放平台']].map(([id,t])=>`<a href="#/${id}" ${id===key?'aria-current="page"':''}>${t}</a>`).join('')}</nav>`
 }
 
 function requestBreakdown(d){

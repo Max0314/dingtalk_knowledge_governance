@@ -189,6 +189,28 @@ async def guard_middleware(request: Request, call_next):
     """401 for /api/* without a valid session. Static assets stay public."""
     settings = get_settings()
     path = request.url.path
+    if path.startswith("/api/open/"):
+        from fastapi import HTTPException
+        from .connector_access import authorize, _record, SCOPES
+        if path not in {f"/api/open/v1/{scope}" for scope in SCOPES} or request.method != "POST":
+            return JSONResponse({"detail": "not_found"}, status_code=404)
+        length = request.headers.get("content-length", "")
+        if not length.isascii() or not length.isdecimal() or len(length) > 5 or int(length) > 32768:
+            return JSONResponse({"detail": "body_size_required"}, status_code=413)
+        try:
+            request.state.connector = await run_in_threadpool(authorize, request)
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
+                                headers={"Cache-Control": "no-store", **(exc.headers or {})})
+        except SQLAlchemyError:
+            return JSONResponse({"detail": "service_unavailable"}, status_code=503)
+        try:
+            response = await call_next(request)
+        except SQLAlchemyError:
+            response = JSONResponse({"detail": "service_unavailable"}, status_code=503)
+        _record(request.state.connector.id, "success" if response.status_code < 400 else "error")
+        response.headers["Cache-Control"] = "no-store"
+        return response
     if path.startswith("/api/export/"):
         # Fail closed for the whole namespace. Route-local checks remain as
         # defence in depth, but a future export handler cannot accidentally

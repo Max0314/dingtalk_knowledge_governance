@@ -24,6 +24,13 @@ test('search results render malicious titles, paths and uploaders as text',()=>{
   assert.ok(!/<(?:img|svg|iframe|script)\b/.test(html));assert.ok(!html.includes('href="javascript:'));
   assert.ok(html.includes('&lt;svg'));assert.ok(html.includes('&lt;img'));assert.ok(!html.includes('href="#"'));
 });
+test('search highlight escapes both matching text and surrounding markup',()=>{
+  const context=helpers();
+  vm.runInContext(explorer,context);
+  const html=vm.runInContext(`searchHighlight('A <SVG> <img> 中文', '<svg>')`,context);
+  assert.equal(html,'A <mark>&lt;SVG&gt;</mark> &lt;img&gt; 中文');
+  assert.equal(vm.runInContext("searchHighlight('固件升级说明','升级')",context),'固件<mark>升级</mark>说明');
+});
 test('review details escape model-generated findings and document metadata',async()=>{
   const context=helpers();let output='';
   Object.assign(context,{navAbort:null,ensureCurrentNav:()=>{},api:async()=>({name:'<img src=x onerror=alert(1)>',node_id:'synthetic',workspace_id:'synthetic',

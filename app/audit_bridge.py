@@ -1129,7 +1129,9 @@ def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool 
                 await asyncio.gather(*searches.values(), return_exceptions=True)
                 await node_batch.close()
 
+        from .directory_repair import apply_known_parent, known_parents
         located, timed_out = asyncio.run(_locate_all())
+        parents = known_parents(db, settings, links)
         unlocated += timed_out
         summary["locator_attempted"] = summary.get("locator_attempted", 0) + len(attempted)
         for event, names, dentries, nodes in located:
@@ -1176,6 +1178,8 @@ def _process_audit_events(db: Session, settings: Settings, *, drain_walks: bool 
                 doc = _upsert_audit_document(db, settings, event, hit, hit_path)
                 if doc is None:
                     continue
+                if parents:
+                    apply_known_parent(doc, links.get(event.biz_id), parents)
                 summary["direct_upserts"] = summary.get("direct_upserts", 0) + 1
                 # 完成语义按类型收口：上传文件须有数字下载键，原生
                 # .adoc 由 node id 导出正文；元数据类只更新镜像。
@@ -1312,6 +1316,7 @@ def _refresh_confirmed_metadata(db, settings, summary, window=()):
         return
     client = DingtalkClient(settings)
     # A historical lifecycle match can still refer to a deleted entry.
+    links = {}
     # One such UUID makes DingTalk reject the entire batch with HTTP 500.
     keys = list(dict.fromkeys(e.biz_id for e in rows if e.biz_id and e.biz_id.isascii()
                               and e.biz_id.isdecimal()))
@@ -1355,12 +1360,17 @@ def _refresh_confirmed_metadata(db, settings, summary, window=()):
         nodes = []
     except (httpx.RequestError, ValueError, RuntimeError, TimeoutError):
         nodes = []
+    from .directory_repair import apply_known_parent, known_parents
+    parents = known_parents(db, settings, links)
     confirmed = {n["node_id"]: n for n in nodes if n.get("node_id") in ids and n.get("workspace_id")}
     for e in rows:
         node = confirmed.get(e.matched_node_id)
         if node:
-            if _upsert_audit_document(db, settings, e, node, "") is None:
+            doc = _upsert_audit_document(db, settings, e, node, "")
+            if doc is None:
                 continue
+            if parents:
+                apply_known_parent(doc, links.get(e.biz_id), parents)
             _finish(db, e, "metadata_applied_review_paused")
             summary["metadata_refreshed"] = summary.get("metadata_refreshed", 0) + 1
         elif e.locate_attempts >= settings.bridge_locator_max_attempts:

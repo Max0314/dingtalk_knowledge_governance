@@ -80,6 +80,10 @@ def _change_hook(db, *_):
 
 
 def install_change_hooks():
+    # Standalone managed reviews and repair jobs also write document metadata.
+    if get_settings().search_index_enabled:
+        from . import search_index
+        search_index.install()
     global _installed
     if not _installed:
         event.listen(Session, "before_flush", _change_hook)

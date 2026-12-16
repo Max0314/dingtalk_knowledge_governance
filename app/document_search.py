@@ -114,18 +114,21 @@ def _parent_paths(db, snapshot, seeds, *, require_root=False):
     roots = {(r.workspace_id, r.node_id) for r in db.scalars(
         select(DirectoryRoot).where(DirectoryRoot.workspace_id.in_({w for w, _ in seeds})))} if seeds else set()
     found = {}
-    frontier = {key for key in seeds if key[1]}
+    frontier = {key for key in seeds if key[1]} - roots
     for _ in range(12):
         if not frontier:
             break
         ids = {node for _, node in frontier}
-        rows = db.execute(select(Document.workspace_id, Document.node_id, Document.parent_node_id, Document.name)
-                          .where(Document.node_id.in_(ids), Document.is_folder.is_(True),
-                                 Document.is_deleted.is_(False), Document.directory_pending.is_(False)))
-        for ws, node, parent, name in rows:
-            if (ws, node) in frontier:
+        rows = db.execute(select(Document.workspace_id, Document.node_id, Document.parent_node_id, Document.name,
+                                 Document.is_folder, Document.is_deleted, Document.directory_pending)
+                          .where(Document.node_id.in_(ids)))
+        live = set()
+        for ws, node, parent, name, folder, deleted, pending in rows:
+            live.add(node)
+            if (ws, node) in frontier and folder and not deleted and not pending:
                 found[ws, node] = (parent, name)
-        remaining = frontier - found.keys()
+        # Never replace a moved, deleted or uncertain live edge with a historical one.
+        remaining = {key for key in frontier if key[1] not in live}
         if remaining and not require_root and snapshot:
             rows = db.execute(select(HistoricalFileNode.workspace_id, HistoricalFileNode.node_id, HistoricalFileNode.parent_node_id,
                                      HistoricalFileNode.name).where(HistoricalFileNode.snapshot_id == snapshot,
@@ -133,7 +136,7 @@ def _parent_paths(db, snapshot, seeds, *, require_root=False):
             for ws, node, parent, name in rows:
                 if (ws, node) in remaining:
                     found[ws, node] = (parent, name)
-        frontier = {(ws, found[ws, node][0]) for ws, node in frontier if (ws, node) in found and found[ws, node][0]} - found.keys()
+        frontier = {(ws, found[ws, node][0]) for ws, node in frontier if (ws, node) in found and found[ws, node][0]} - found.keys() - roots
 
     paths = {}
     for ws, node in seeds:
@@ -152,7 +155,8 @@ def _parent_paths(db, snapshot, seeds, *, require_root=False):
 
 
 def search(db, *, query, kind, workspace_id, folder, year, month, day, date_from, date_to, scope,
-           owner, uploader_department, biz_group, employee, uploader, cursor, previous, limit, levels=None):
+           owner, uploader_department, biz_group, employee, uploader, cursor, previous, limit, levels=None,
+           match="name", sort="newest", extension=""):
     first, last = date_window(year, month, day, date_from, date_to)
     marker = _decode_cursor(cursor) if cursor else None
     previous = bool(previous and marker)
@@ -162,7 +166,31 @@ def search(db, *, query, kind, workspace_id, folder, year, month, day, date_from
               and workspace_level_selected(workspace_level(ws.name), levels, scope)}
     if not scoped:
         return {"items": [], "next_cursor": "", "previous_cursor": ""}
-    snapshot = metrics.primary_snapshot_id(db) if use_projected_statistics() else metrics.uploader_snapshot_id(db) or metrics.primary_snapshot_id(db)
+    hits = None
+    if query and get_settings().search_index_enabled:
+        from .search_query import lookup
+        hits, _ = lookup(db, spaces=scoped, keyword=query, kind=kind,
+                         fields=("name", "path") if match == "both" else (match,),
+                         extensions=[extension.lower()] if extension else (),
+                         folder=folder if folder != "(根目录)" else "",
+                         first=first.isoformat() if first else "", last=last.isoformat() if last else "")
+        if not hits:
+            return {"items": [], "next_cursor": "", "previous_cursor": ""}
+    elif query and match != "name":
+        raise HTTPException(503, "目录索引未启用，请先按名称检索。")
+    parents = ("",) if folder == "(根目录)" else (folder,)
+    indexed_folder = bool(folder and not query and get_settings().search_index_enabled)
+    if indexed_folder:
+        from .search_index import SearchNode
+        from .search_query import require_index
+        snapshot = require_index(db)
+    else:
+        snapshot = metrics.primary_snapshot_id(db) if use_projected_statistics() else metrics.uploader_snapshot_id(db) or metrics.primary_snapshot_id(db)
+    if folder == "(根目录)" and workspace_id:
+        from .db import DirectoryRoot
+        root = db.get(DirectoryRoot, workspace_id)
+        if root and root.node_id:
+            parents = ("", root.node_id)
     baseline = db.get(HistoricalSnapshot, snapshot) if snapshot else None
     baseline_kind = (baseline.definition or {}).get("creator_identity_kind", "unknown") if baseline else "unknown"
     if baseline_kind not in {"user_id", "union_id"}:
@@ -197,15 +225,27 @@ def search(db, *, query, kind, workspace_id, folder, year, month, day, date_from
         business_day = _business_day(created, dialect)
         event_month = func.substr(business_day, 1, 7)
         stmt = stmt.where(ws_id.in_(scoped))
-        if query:
+        if hits is not None:
+            stmt = stmt.where(node_id.in_(list(hits)))
+        elif query:
             stmt = stmt.where(title.contains(query, autoescape=True))
+        if extension:
+            stmt = stmt.where(func.lower(Document.extension if origin == "live" else
+                                          func.coalesce(Document.extension, model.extension)) == extension.lower())
         if folder:
-            parent = "" if folder == "(根目录)" else folder
+            if indexed_folder:
+                # Start at the indexed edge, then probe by primary or snapshot/node key.
+                edges = SearchNode.__table__.join(model.__table__, SearchNode.node == node_id)
+                stmt = (stmt.select_from(edges)
+                        .where(SearchNode.workspace.in_(scoped), SearchNode.parent.in_(parents),
+                               SearchNode.pending == false())
+                        .prefix_with("STRAIGHT_JOIN", dialect="mysql"))
             if origin == "live":
-                stmt = stmt.where(Document.parent_node_id == parent, Document.directory_pending.is_(False))
+                stmt = stmt.where(Document.parent_node_id.in_(parents), Document.directory_pending.is_(False))
             else:
                 live_parent_known = and_(Document.workspace_id == ws_id, Document.directory_pending.is_(False))
-                stmt = stmt.where(case((live_parent_known, Document.parent_node_id), else_=model.parent_node_id) == parent)
+                stmt = stmt.where(or_(Document.node_id.is_(None), live_parent_known),
+                                  case((live_parent_known, Document.parent_node_id), else_=model.parent_node_id).in_(parents))
         if first:
             stmt = stmt.where(created >= (first - timedelta(days=2)).isoformat(), business_day >= first.isoformat())
         if last:
@@ -220,25 +260,40 @@ def search(db, *, query, kind, workspace_id, folder, year, month, day, date_from
         if uploader:
             named = exists(select(1).where(EmployeeMap.user_id == creator, EmployeeMap.name.contains(uploader, autoescape=True)))
             stmt = stmt.where(or_(creator == uploader, named, Document.uploader_name.contains(uploader, autoescape=True)))
-        if marker:
+        if marker and hits is None:
             stmt = stmt.where(_cursor_filter((created, node_id, ws_id, literal(origin)), marker, previous))
         direction = lambda column: column.asc() if previous else column.desc()
         for node_type in (("file", "folder") if kind == "all" else (kind,)):
             type_filter = (HistoricalFileNode.node_type == node_type if origin == "baseline"
                            else Document.is_folder == (true() if node_type == "folder" else false()))
-            page = stmt.where(type_filter).order_by(direction(created), direction(node_id), direction(ws_id)).limit(limit + 1)
-            if not workspace_id:
+            page = stmt.where(type_filter).order_by(direction(created), direction(node_id), direction(ws_id)).limit(len(hits) if hits else limit + 1)
+            if hits is not None or indexed_folder:
+                index = "ix_hfn_snapshot_node" if origin == "baseline" else "PRIMARY"
+                page = page.with_hint(model, f"FORCE INDEX ({index})", dialect_name="mysql")
+            elif not workspace_id:
                 index = "ix_hfn_file_page_cover" if origin == "baseline" else "ix_documents_current_cover"
                 page = page.with_hint(model, f"FORCE INDEX ({index})", dialect_name="mysql")
             arms.append(page.subquery())
     merged = union_all(*(select(arm) for arm in arms)).subquery()
     try:
         rows = db.execute(select(merged).order_by(*(direction(merged.c[key]) for key in ("created_at", "node_id", "workspace_id", "origin")))
-                          .limit(limit + 1).prefix_with("/*+ MAX_EXECUTION_TIME(3000) */", dialect="mysql")).all()
+                          .limit(len(hits) if hits else limit + 1).prefix_with("/*+ MAX_EXECUTION_TIME(3000) */", dialect="mysql")).all()
     except DBAPIError as exc:
         if getattr(exc.orig, "args", ())[:1] == (3024,):
             raise HTTPException(503, "匹配范围较大，请选择知识库或日期后再搜索。") from exc
         raise
+    if hits is not None:
+        def rank(row):
+            hit = hits[row.node_id]
+            return (hit.rank if sort == "relevance" else 0, hit.updated if sort == "updated" else row.created_at,
+                    row.node_id, row.workspace_id, row.origin)
+        rows = sorted(rows, key=rank, reverse=True)
+        if marker:
+            offset = next((i for i, row in enumerate(rows)
+                           if [row.created_at, row.node_id, row.workspace_id, row.origin] == marker), None)
+            if offset is None:
+                raise HTTPException(422, "检索结果已变化，请重新搜索。")
+            rows = list(reversed(rows[:offset])) if previous else rows[offset + 1:]
     has_extra = len(rows) > limit
     rows = rows[:limit]
     if previous:
@@ -267,7 +322,7 @@ def search(db, *, query, kind, workspace_id, folder, year, month, day, date_from
             continue
         node = doc or base_row
         path_known = doc and not doc.directory_pending and doc.workspace_id == row.workspace_id
-        parent = doc.parent_node_id if path_known else base_row.parent_node_id if base_row else None
+        parent = doc.parent_node_id if path_known else base_row.parent_node_id if not doc and base_row else None
         if parent is not None:
             seeds.add((row.workspace_id, parent))
         score = scores.get(row.node_id)
@@ -279,9 +334,13 @@ def search(db, *, query, kind, workspace_id, folder, year, month, day, date_from
                       "uploader_name": (doc.uploader_name if doc else "") or (names.get(base_row.creator_user_id, "") if base_row else ""),
                       "uploader_department": doc.department_name if doc else "", "ai_score": round(score, 1) if score is not None else None,
                       "has_detail": bool(doc)})
-    paths = _parent_paths(db, snapshot, seeds)
+    paths = _parent_paths(db, snapshot, seeds) if hits is None else {}
     for item in items:
-        item["path"] = paths.get((item["workspace_id"], item["parent_node_id"]))
+        hit = hits.get(item["node_id"]) if hits else None
+        item["path"] = ((hit.path if hit else paths.get((item["workspace_id"], item["parent_node_id"])))
+                        if item["parent_node_id"] is not None else None)
+        item["matched_fields"] = hit.matches if hit else (["name"] if query else [])
+        item["updated_day"] = hit.updated if hit else ""
     return {"items": items, "next_cursor": _encode_cursor(rows[-1]) if (bool(marker) if previous else has_extra) else "",
             "previous_cursor": _encode_cursor(rows[0]) if (has_extra if previous else bool(marker)) else ""}
 

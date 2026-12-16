@@ -37,7 +37,7 @@ def _signature(doc):
             doc.parent_node_id, doc.directory_pending, doc.metadata_applied_at)
 
 
-def _attach(chain, root, wiki, signature):
+def _attach(chain, root, wiki, signature, storage=None):
     """Commit a complete, same-library path or nothing. No HTTP while rows are locked."""
     ws, node = signature[:2]
     if not chain or chain[0] != node or root in chain or len(set(chain)) != len(chain):
@@ -72,8 +72,49 @@ def _attach(chain, root, wiki, signature):
                                source_created_at=wiki[key].get("created_at") or "",
                                source_updated_at=wiki[key].get("updated_at") or "")
                 db.add(row)
+            if row.parent_node_id != parent or row.directory_pending:
+                row.path = ""
             row.parent_node_id, row.directory_pending = parent, False
+            if key != node and storage and not row.storage_dentry_id:
+                row.storage_dentry_id = storage.get(key, "")
         return True
+
+
+def known_parents(db, settings, links):
+    """Resolve only the direct metadata batch, with one indexed lookup per batch."""
+    if not getattr(settings, "search_index_enabled", False):
+        return {}
+    keys = {link["parent"] for link in links.values() if link and link.get("kind") == "FILE"
+            and not link.get("deleted") and link.get("parent")}
+    if not keys:
+        return {}
+    parents = {}
+    rows = db.execute(select(Document.storage_dentry_id, Document.node_id, Document.workspace_id,
+                             Document.is_folder, Document.is_deleted, Document.directory_pending)
+                      .where(Document.storage_dentry_id.in_(keys)).limit(2 * len(keys) + 1))
+    for i, row in enumerate(rows):
+        if i >= 2 * len(keys):
+            return {}  # Never infer uniqueness from a truncated result.
+        key = row.storage_dentry_id
+        parents[key] = row if key not in parents else None
+    return parents
+
+
+def apply_known_parent(doc, link, parents):
+    """Reuse an exact edge already returned for an audited item. Never request a page."""
+    if (not link or link.get("deleted") or not link.get("parent") or link.get("node") != doc.node_id
+            or doc.is_folder or doc.is_deleted or link.get("kind") != "FILE"):
+        return
+    # Reject ambiguous IDs even if only one of them happens to be in this library.
+    parent = parents.get(link["parent"])
+    if not parent:
+        return
+    if (parent.workspace_id != doc.workspace_id or not parent.is_folder or parent.is_deleted
+            or parent.directory_pending or parent.node_id == doc.node_id):
+        return
+    # Ancestors are resolved and checked separately on every authorized read.
+    if doc.directory_pending or not doc.parent_node_id or doc.parent_node_id != parent.node_id:
+        doc.parent_node_id, doc.path, doc.directory_pending = parent.node_id, "", False
 
 
 async def _by_id(targets, settings, client, limit):
@@ -126,6 +167,11 @@ async def _by_id(targets, settings, client, limit):
             if not pending:
                 break
 
+        storage = {}
+        for key, link in links.items():
+            if not link["deleted"] and link["kind"] == "FOLDER":
+                node = link["node"]
+                storage[node] = key if node not in storage else ""
         wiki, duplicates = {}, set()
         for target, chain in complete:
             needed = [key for key in chain if key not in wiki]
@@ -142,7 +188,7 @@ async def _by_id(targets, settings, client, limit):
                         if wiki[key] is not None:
                             duplicates.add(key)
                         wiki[key] = hit
-            if not duplicates.intersection(chain) and _attach(chain, known[target[0]], wiki, target):
+            if not duplicates.intersection(chain) and _attach(chain, known[target[0]], wiki, target, storage):
                 repaired += 1
     except (IntegrationError, httpx.RequestError, TimeoutError):
         return dict(calls=calls, repaired=repaired, directory_wait=True)
@@ -178,6 +224,41 @@ async def reconcile(items, settings, client, limit):
         if fallback.get("directory_wait"):
             result["directory_wait"] = True
     return result
+
+
+async def repair_spare(settings, limit):
+    """Use only a remainder of the existing daily budget, never the page request path."""
+    from .search_index import SearchNode, SearchState
+    from .integrations import DingtalkClient
+    from .connector_access import shareable
+    from .db import Workspace
+    if limit < 4 or not settings.wiki_storage_space_id:
+        return {}
+    targets = []
+    with SessionLocal.begin() as db:
+        state = db.get(SearchState, 1)
+        if not state or state.phase != "ready":
+            return {}
+        now = utcnow()
+        due = list(db.scalars(select(SearchNode).where(SearchNode.repair_due <= now)
+                    .order_by(SearchNode.repair_due, SearchNode.id).limit(10).with_for_update()))
+        if not due:
+            return {}
+        docs = {d.node_id: d for d in db.scalars(select(Document).where(Document.node_id.in_([n.node for n in due])))}
+        spaces = {w.workspace_id: w for w in db.scalars(select(Workspace).where(
+            Workspace.workspace_id.in_({n.workspace for n in due})))}
+        for n in due:
+            doc = docs.get(n.node)
+            # Claim before HTTP. No immediate loop on absent/ambiguous storage entries.
+            n.repair_due = now + timedelta(days=7)
+            if not doc or not doc.directory_pending or doc.is_deleted or doc.is_folder:
+                n.repair_due = None
+                continue
+            key = doc.storage_dentry_id or ""
+            if (doc.workspace_id == n.workspace and shareable(spaces.get(n.workspace))
+                    and key.isascii() and key.isdecimal()):
+                targets.append(_signature(doc))
+    return await _by_id(targets, settings, DingtalkClient(settings), limit) if targets else {}
 
 
 async def _by_page(items, settings, client, limit):

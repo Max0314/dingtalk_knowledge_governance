@@ -14,6 +14,11 @@ class Settings(BaseSettings):
     read_cache_ttl_seconds: int = Field(default=600, ge=30, le=600)
     read_cache_max_age_seconds: int = Field(default=900, ge=60, le=900)
     live_browse_enabled: bool = False
+    search_index_enabled: bool = False
+    search_repair_spare_enabled: bool = False
+    open_search_enabled: bool = False
+    search_index_batch: int = Field(default=150, ge=10, le=250)
+    search_index_interval: int = Field(default=5, ge=2, le=300)
     default_actor: str = "knowledge-governance-admin"
     public_base_url: str = "http://localhost:39021"
     # Explicit outbound HTTPS exceptions for legacy enterprise gateways.

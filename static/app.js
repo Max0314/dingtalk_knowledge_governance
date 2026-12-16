@@ -479,7 +479,7 @@ function renderUser(u){const box=document.querySelector('#userBox');if(!box)retu
 
 /* ---- hash router：#/视图、#/doc/:id、#/ws/:id。浏览器前进/后退可用，
    详情页"返回"走 history.back() 回到真实来源页。 ---- */
-const views={increments,documents,reviews,rules:()=>formalRules(),workspaces,models:()=>models(),diagnostics};
+const views={increments,documents,reviews,rules:()=>formalRules(),workspaces,models:()=>models(),diagnostics,connectors:()=>connectorPlatform()};
 function routeOf(hash){const h=(hash||'').split('?')[0].replace(/^#\/?/,'');const i=h.indexOf('/');
   const head=i<0?h:h.slice(0,i),rest=i<0?'':decodeURIComponent(h.slice(i+1));
   if(head==='doc'&&rest)return{view:'documents',key:h,run:()=>documentDetail(rest)};

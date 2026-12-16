@@ -702,6 +702,9 @@ def init_db(max_attempts: int = 30, retry_delay: float = 2.0) -> None:
     if get_settings().metadata_only or get_settings().bi_push_enabled:
         from .bi_projection import install_change_hooks
         install_change_hooks()
+    elif get_settings().search_index_enabled:
+        from . import search_index
+        search_index.install()
     last_error: Exception | None = None
     for attempt in range(max_attempts):
         try:
