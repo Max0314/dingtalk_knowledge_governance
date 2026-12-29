@@ -19,6 +19,7 @@ BUCKETS = ("officialUploadedFileCount", "robotExcludedFileCount", "unknownIdenti
 RD_FIRST_MONTH = "2025-01"
 RD_PREFIX = "rd-month/"
 RD_KEYS = {"month", "uploadedFileCount", "scoredDocumentCount", "scoreSum"}
+SAMPLE_KEYS = {"departmentCount", "coveredDepartments", "minimumPerDepartment", "pendingReviews"}
 
 
 class ContractError(ValueError):
@@ -104,12 +105,16 @@ def _quality(row, path):
     _require(sum(row[k] for k in ("passCount", "manualReviewCount", "returnCount")) <= row["reviewedDocumentCount"], path)
 
 
+def _rd_keys(row):
+    return RD_KEYS | {"sample"} if isinstance(row, dict) and "sample" in row else RD_KEYS
+
+
 def _rows(value, keys, row_keys, path):
     _require(type(value) is list, path)
     previous = None
     for i, row in enumerate(value):
         p = f"{path}[{i}]"
-        _object(row, keys, p)
+        _object(row, keys(row) if callable(keys) else keys, p)
         key = tuple(row[k] for k in row_keys)
         for k, v in zip(row_keys, key):
             _text(v, p + "." + k, 160 if k == "key" else 128)
@@ -159,7 +164,7 @@ def validate_snapshot(v, now=None):
     _object(d, keys | ({"rdMonthly"} if isinstance(d, dict) and "rdMonthly" in d else set()), "data")
     if "rdMonthly" in d:
         path = "data.rdMonthly"
-        _rows(d["rdMonthly"], RD_KEYS, ("month",), path)
+        _rows(d["rdMonthly"], _rd_keys, ("month",), path)
         _require(bool(d["rdMonthly"]), path)
         for r in d["rdMonthly"]:
             _month(r["month"], path + ".month")
@@ -167,6 +172,15 @@ def validate_snapshot(v, now=None):
             _count(r["uploadedFileCount"], path + ".uploadedFileCount")
             _count(r["scoredDocumentCount"], path + ".scoredDocumentCount")
             _score_sum(r, path)
+            if "sample" in r:
+                info = r["sample"]
+                _object(info, SAMPLE_KEYS, path + ".sample")
+                for key in SAMPLE_KEYS:
+                    _count(info[key], path + ".sample." + key)
+                total, covered = info["departmentCount"], info["coveredDepartments"]
+                n, minimum = r["scoredDocumentCount"], info["minimumPerDepartment"]
+                _require(total == 7 and covered <= min(total, n) and bool(covered) == bool(n)
+                         and bool(minimum) == (covered == total) and minimum * total <= n, path + ".sample")
     s = d["summary"]
     sc = {"workspaceCount", "totalFileCount", "currentMonthNewFileCount", "undatedFileCount"}
     _object(s, sc | Q_KEYS | {"currentMonthQuality"}, "data.summary")
@@ -285,7 +299,7 @@ def _materialize_parts(parts, snapshot_id, sequence):
             diagnostics.append(value["diagnostics"])
             versions.append(value["identityVersion"])
         elif key.startswith(RD_PREFIX):
-            _object(value, RD_KEYS, "partition.rdMonth")
+            _object(value, _rd_keys(value), "partition.rdMonth")
             _require(value["month"] == key[len(RD_PREFIX):], "partition.rdMonth.month")
             rd_monthly.append(value)
     _require(meta["identityVersions"] == versions, "partition.identityVersions")

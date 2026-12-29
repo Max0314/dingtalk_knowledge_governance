@@ -138,25 +138,38 @@ def _rd_month_parts(db, months, names):
         .where(org.month.in_(months), org.is_rd_system.is_(True), org.details_ready.is_(True)).distinct()))
     ready_months = {month for month, _ in memberships}
     missing = set()
-    totals = {month: [0, 0, Decimal(0)] for month in months}
+    totals = {month: [0, 0, Decimal(0), 0] for month in months}
+    departments = {month: {} for month in months}
+    for month, dept in memberships:
+        departments[month][dept] = 0
     upload, quality = BIUploadDay, BIQualityMonth
     for model, columns, offset in (
         (upload, (upload.file_count,), 0),
-        (quality, (quality.scored_count, quality.score_sum), 1),
+        (quality, (quality.scored_count, quality.score_sum, quality.manual_count), 1),
     ):
         rows = db.execute(select(model.month, Workspace.owner_department_name, *map(func.sum, columns))
             .join(Workspace, Workspace.workspace_id == model.workspace_id)
             .where(model.month.in_(months), model.workspace_id.in_(names))
             .group_by(model.month, Workspace.owner_department_name))
         for month, department, *counts in rows:
-            if month not in ready_months and counts[0]:
+            if month not in ready_months and any(counts):
                 missing.add(month)
             elif (month, department) in memberships:
+                if model is quality:
+                    departments[month][department] = int(counts[0])
                 for index, value in enumerate(counts, offset):
                     totals[month][index] += value
-    parts = {RD_PREFIX + month: {"month": month, "uploadedFileCount": int(uploaded),
-                              "scoredDocumentCount": int(scored), "scoreSum": format(score, ".4f")}
-             for month, (uploaded, scored, score) in totals.items() if month not in missing}
+    parts = {}
+    for month, (uploaded, scored, score, pending) in totals.items():
+        if month in missing:
+            continue
+        row = {"month": month, "uploadedFileCount": int(uploaded),
+               "scoredDocumentCount": int(scored), "scoreSum": format(score, ".4f")}
+        counts = departments[month].values()
+        if len(counts) == 7:
+            row["sample"] = dict(departmentCount=len(counts), coveredDepartments=sum(n > 0 for n in counts),
+                                 minimumPerDepartment=min(counts), pendingReviews=int(pending))
+        parts[RD_PREFIX + month] = row
     return parts, {RD_PREFIX + month for month in missing}
 
 

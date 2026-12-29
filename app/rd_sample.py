@@ -27,7 +27,7 @@ from .rd_review_db import RDPilotCall
 from .rd_review_model import UTF8_ESTIMATE, FlashConfig, NeoFlowChat, PilotModelError
 from .rd_review_rubric import SAMPLE_TRIGGER, SAMPLE_VERSION, metadata_hint
 from .rd_sample_evidence import classify, excluded
-from .rd_sample_score import OUTPUT_LIMIT, evaluate, official_review, prompt
+from .rd_sample_score import OUTPUT_LIMIT, evaluate, official_review, prompt, reconcile_grade
 from .service import active_model, is_robot_uploader, robot_keys
 
 # Limits per ten requested scores, always subject to the shared monthly ledger.
@@ -228,7 +228,7 @@ def recurring_deductions(db, month):
     stmt = (select(review.rule_version, review.model_config_version, review.dimensions)
             .select_from(call).join(job, job.job_id == call.sample_id)
             .join(review, review.review_instance_id == job.result_review_instance_id)
-            .where(call.batch_id == ledger(month).id, review.trigger == SAMPLE_TRIGGER))
+            .where(call.batch_id == ledger(month).id, call.attempt == 1, review.trigger == SAMPLE_TRIGGER))
     totals, deductions = Counter(), Counter()
     for rule, model, dimensions in db.execute(stmt):
         for i in range(1, 9):
@@ -260,7 +260,7 @@ def unresolved(db, *, today=False):
     return bool(db.scalar(stmt.limit(1)))
 
 
-def reserve(db, item, settings, node_scope, job_id, reserved, version, target, fingerprint):
+def reserve(db, item, settings, node_scope, job_id, reserved, version, target, fingerprint, *, verification=False):
     if _control(db).active_batch:
         raise PilotError("other_review_running")
     batch = ledger(item["month"])
@@ -281,14 +281,20 @@ def reserve(db, item, settings, node_scope, job_id, reserved, version, target, f
     frozen(db, item, settings, node_scope)
     # A sent or unsettled model call also consumes the fingerprint, including
     # when a different node in another upload month has identical content.
-    if (db.scalar(select(RDPilotCall.sample_id).where(RDPilotCall.sample_fingerprint == fingerprint))
+    if verification:
+        first = db.get(RDPilotCall, (job_id, "official", 1), with_for_update=True)
+        if (not first or first.sample_fingerprint != fingerprint or first.code != "checking"
+                or first.state != "settled" or db.get(RDPilotCall, (job_id, "official", 2))):
+            raise PilotError("duplicate_content")
+    elif (db.scalar(select(RDPilotCall.sample_id).where(RDPilotCall.sample_fingerprint == fingerprint))
             or db.scalar(select(ReviewInstance.review_instance_id).where(
                 ReviewInstance.content_fingerprint == fingerprint, ReviewInstance.review_scope == "full_content").limit(1))):
         raise PilotError("duplicate_content")
     if model_config(db)[1] != version:
         raise PilotError("model_changed")
-    db.add(RDPilotCall(batch_id=batch.id, sample_id=job_id, variant="official", attempt=1,
-                       sample_department=item["dept"], sample_fingerprint=fingerprint, state="sent", reserved=reserved))
+    db.add(RDPilotCall(batch_id=batch.id, sample_id=job_id, variant="official", attempt=2 if verification else 1,
+                       sample_department=item["dept"], sample_fingerprint=None if verification else fingerprint,
+                       state="sent", reserved=reserved))
 
 
 async def read_body(client, doc, settings, genre):
@@ -309,8 +315,8 @@ async def read_body(client, doc, settings, genre):
     return content
 
 
-def settle(db, job_id, completion, code):
-    call = db.get(RDPilotCall, (job_id, "official", 1), with_for_update=True)
+def settle(db, job_id, completion, code, attempt=1):
+    call = db.get(RDPilotCall, (job_id, "official", attempt), with_for_update=True)
     usage = completion.usage
     call.state, call.code = "settled", code
     call.input_tokens, call.output_tokens, call.total_tokens = usage.input_tokens, usage.output_tokens, usage.total_tokens
@@ -320,6 +326,19 @@ def settle(db, job_id, completion, code):
 
 def sample_id(month, node):
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{SAMPLE_TRIGGER}/{month}/{node}"))
+
+
+def needs_verification(rated):
+    checks = rated["dimensions"]
+    meta = checks["check_1"]
+    return (rated["verdict"] == "manual_review" and meta["critical"] == "present"
+            and bool(meta["review_items"]) and all(checks[f"check_{i}"]["state"] == "partial"
+                                                    for i in meta["review_items"]))
+
+
+def over_reservation(completion, reserved):
+    return (completion.usage.total_tokens > reserved or completion.usage.output_tokens > OUTPUT_LIMIT
+            or completion.usage.input_tokens > reserved - OUTPUT_LIMIT)
 
 
 async def process(item, settings, node_scope, client, model, version, fingerprints, target):
@@ -341,7 +360,8 @@ async def process(item, settings, node_scope, client, model, version, fingerprin
             db.add(ReviewJob(job_id=job_id, node_id=doc.node_id, trigger=SAMPLE_TRIGGER, status="sampling",
                              lease_until=now + timedelta(hours=2),
                              requested_by=f"authorized-operations/{item['month']}"))
-    completion = rated = None
+    completion = rated = verification = None
+    check_code = "verification_invalid"
     code, stop = "skipped", False
     try:
         content = await read_body(client, doc, settings, item["genre"])
@@ -354,12 +374,38 @@ async def process(item, settings, node_scope, client, model, version, fingerprin
             reserve(db, item, settings, node_scope, job_id, reserved, version, target, fingerprint)
         fingerprints.add(fingerprint)
         completion = await model.complete(messages, max_tokens=OUTPUT_LIMIT, structured=True)
-        if (completion.usage.total_tokens > reserved or completion.usage.output_tokens > OUTPUT_LIMIT
-                or completion.usage.input_tokens > reserved - OUTPUT_LIMIT):
+        if over_reservation(completion, reserved):
             code, stop = "token_reservation_exceeded", True
         else:
             rated = evaluate(completion, genre, positions, content=content)
             code = "manual_review" if rated["verdict"] == "manual_review" else "scored"
+            if settings.rd_managed_enabled and needs_verification(rated):
+                # Atomic transition. No unreserved retry, no second download, no exposure of the first score.
+                try:
+                    with SessionLocal.begin() as db:
+                        settle(db, job_id, completion, "checking")
+                        db.flush()
+                        reserve(db, item, settings, node_scope, job_id, reserved + 256, version, target,
+                                fingerprint, verification=True)
+                except PilotError as exc:
+                    rated["dimensions"]["check_1"]["verification"] = "deferred"
+                    stop = exc.code not in {"department_closed", "department_budget", "duplicate_content"}
+                else:
+                    messages[0]["content"] += "独立复核每一处扣分，逐项查找不同的直接依据。无独立依据不得重复扣分。"
+                    try:
+                        verification = await model.complete(messages, max_tokens=OUTPUT_LIMIT, structured=True)
+                        if over_reservation(verification, reserved + 256):
+                            check_code, stop = "verification_over_budget", True
+                        else:
+                            second = evaluate(verification, genre, positions, content=content)
+                            rated = reconcile_grade(rated, second)
+                            code = "manual_review" if rated["verdict"] == "manual_review" else "scored"
+                            check_code = "verification_held" if code == "manual_review" else "verified"
+                    except ValueError:
+                        rated["dimensions"]["check_1"]["verification"] = "invalid"
+                    except (PilotModelError, httpx.HTTPError):
+                        rated["dimensions"]["check_1"]["verification"] = "unsettled"
+                        stop = True
     except PilotModelError as exc:
         # The sent reservation stays outstanding. An uncertain charge is never retried automatically.
         code, stop = exc.code, True
@@ -392,6 +438,8 @@ async def process(item, settings, node_scope, client, model, version, fingerprin
                 job.result_review_instance_id = review.review_instance_id
         if completion:
             settle(db, job_id, completion, code)
+        if verification:
+            settle(db, job_id, verification, check_code, attempt=2)
         job.status = "succeeded" if job.result_review_instance_id else "failed" if stop else "skipped"
         if (settings.rd_managed_enabled and (stop or code == "department_budget")
                 and not completion and not db.get(RDPilotCall, (job_id, "official", 1))):
@@ -402,13 +450,38 @@ async def process(item, settings, node_scope, client, model, version, fingerprin
     return code, stop, completion.usage.total_tokens if completion else None
 
 
-async def execute(month, *, node_scope=False, approved=None, managed=False):
+def verified_pool(db, settings, month, pool):
+    """Recheck only the selected keys after repair. Do not re-read the month's files."""
+    from .directory_repair import paths
+    items, plan = pool
+    org = _members(db, [month]).get(month)
+    if not org or set(org) != set(plan):
+        raise PilotError("rd_organization_snapshot_missing")
+    docs = {d.node_id: d for d in db.scalars(select(Document).where(
+        Document.node_id.in_([item["node"] for item in items])))}
+    chains = paths(db, docs.values())
+    spaces = {w.workspace_id: w for w in db.scalars(select(Workspace).where(
+        Workspace.workspace_id.in_({doc.workspace_id for doc in docs.values()})))}
+    selected = []
+    for original in items:
+        doc = docs.get(original["node"])
+        if doc:
+            item = checked_candidate(doc, spaces.get(doc.workspace_id), org, settings, month, False, chains)
+            if item and item["dept"] == original["dept"]:
+                selected.append(item)
+    return selected, plan
+
+
+async def execute(month, *, node_scope=False, approved=None, managed=False, pool=None):
     settings = get_settings()
     install_change_hooks()
     with SessionLocal() as db:
         if managed and (not settings.rd_managed_enabled or node_scope or approved):
             raise PilotError("managed_scope_required")
-        items, plan = select_sample(db, settings, month, node_scope, exclude_jobs=managed)
+        if pool is not None and not managed:
+            raise PilotError("managed_scope_required")
+        items, plan = (verified_pool(db, settings, month, pool) if pool is not None
+                       else select_sample(db, settings, month, node_scope, exclude_jobs=managed))
         config, version = model_config(db)
         summary = status(db, month)
         patterns = recurring_deductions(db, month)

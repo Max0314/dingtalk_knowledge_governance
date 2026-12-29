@@ -51,7 +51,7 @@ function operationsSummary(d){
     ${d.pending?'<p class="ops-warning">有模型调用待核账，已保留预估用量。原文不重复发送，次日继续其他文档。</p>':''}
     ${d.biError?`<p class="ops-warning">BI 推送异常 · ${esc(d.biError)}</p>`:''}
     ${d.runs.length?`<div class="table-wrap"><table class="gov-table ops-table"><thead><tr><th>执行日期</th><th>上传月</th><th>目录补齐</th><th>可抽评</th><th>新增评分</th><th>待复核</th><th>状态</th></tr></thead><tbody>
-      ${d.runs.map(x=>`<tr><td>${esc(x.day)}</td><td>${esc(x.month)}</td>${['repaired','eligible','scored','held'].map(k=>`<td>${esc(x.summary[k]??'—')}</td>`).join('')}<td>${esc(stateLabel[x.state]||x.state)} ${esc(reason[x.summary.reason]||x.summary.reason)}${x.summary.directory_wait?' · 目录核对延迟':''}</td></tr>`).join('')}
+      ${d.runs.map(x=>`<tr><td>${esc(x.day)}</td><td>${esc(x.month)}</td>${['repaired','eligible','scored','held'].map(k=>`<td>${esc(x.summary[k]??'—')}</td>`).join('')}<td>${esc(stateLabel[x.state]||x.state)} ${esc(reason[x.summary.reason]||x.summary.reason)}${x.summary.fallback?' · 按父目录核验':''}${x.summary.directory_wait?' · 目录核对延迟':''}${x.summary.directory_error?' · '+esc(x.summary.directory_stage)+' '+esc(x.summary.directory_error):''}${x.summary.page_error?' · '+esc(x.summary.page_error):''}</td></tr>`).join('')}
     </tbody></table></div>`:`<p class="hint">${d.configured?'尚无执行记录。':'自动抽评未启用。查看本页不会触发采集或模型调用。'}</p>`}
     </div>`
 }
@@ -69,14 +69,15 @@ async function formalRules(){
     <section class="card gov ops-rule section-gap">
       <div class="ops-heading"><h2>文体评分细则</h2><select class="input" id="gov-genre" aria-label="选择文体">${d.genres.map((g,i)=>`<option value="${i}">${esc(g.name)}</option>`).join('')}</select></div>
       <div id="gov-checks"></div>
-      <p>按适用项折算为百分制，70 分起通过。关键项缺失、内容矛盾或扣分依据重复时转人工复核，暂不计入正式均分。</p>
+      <p>八项基础检查按权重折算至 80 分。可复现实例、边界处理、交叉验证、跨场景复用各 5 分，需各有两处独立证据。70 分起通过，BI 均分目标为 75 分。</p>
+      <p>同一依据多次扣分时，在预算内独立复核一次。关键项缺失、矛盾或复核仍有争议时交人工确认，暂不计入均分。</p>
     </section>
     <p class="hint">旧版规则仅用于历史流程。<a class="gov-link" href="#/rules?legacy=1">管理旧版规则</a></p>`);
   const select=document.querySelector('#gov-genre');
   select.onchange=()=>{
     const g=d.genres[select.value];
     document.querySelector('#gov-checks').innerHTML=`<p class="gov-result">关键要求 · ${esc(g.critical)}</p>
-      ${g.checks.map((label,i)=>`<div class="gov-check"><span>${i+1}. ${esc(label)} ${g.core.includes(i+1)?'<span class="gov-tag">核心</span>':''}</span><b>${g.weights[i]} 分</b></div>`).join('')}`
+      ${g.checks.map((label,i)=>`<div class="gov-check"><span>${i+1}. ${esc(label)} ${g.core.includes(i+1)?'<span class="gov-tag">核心</span>':''}</span><b>权重 ${g.weights[i]}%</b></div>`).join('')}`
   };
   select.onchange()
 }

@@ -40,7 +40,7 @@ def claim(day, month):
 
 def verify(settings):
     if (not settings.rd_managed_enabled or not settings.rd_sample_execute or settings.rd_pilot_execute
-            or settings.notify_on_pass or settings.audit_alert_user_id
+            or settings.notify_enabled or settings.notify_on_pass or settings.audit_alert_user_id
             or settings.demo_mode or not settings.bi_push_enabled or settings.stream_enabled):
         raise PilotError("isolated_sample_settings_required")
     isolated_reader(settings)
@@ -70,7 +70,7 @@ async def run_month(month, settings, calls, result):
             result.update(await reconcile(items, settings, DingtalkClient(settings), calls))
         except IntegrationError:
             result["directory_wait"] = True
-    report = await sample.execute(month, managed=True)
+    report = await sample.execute(month, managed=True, pool=(items, plan))
     outcomes = report.get("outcomes", {})
     result["outcomes"] = dict(outcomes)
     result.update(eligible=report["candidates"], scored=report["scored"]-before["scored"],

@@ -32,7 +32,7 @@ def test_grading_and_evidence():
     checks[0] = ["partial", "incomplete", 1]
     checks[6] = ["partial", "hard_to_locate", 1, 2]
     grade = evaluate(response(checks, critical="missing", text="private"), "测试报告", 2)
-    assert grade["ai_score"] == 88.75 and grade["verdict"] == "manual_review"
+    assert grade["ai_score"] == 71 and grade["verdict"] == "manual_review"
     assert "private" not in str(grade)
     with pytest.raises(ValueError):
         evaluate(response(checks, genre="合同法务"), "测试报告", 1)
@@ -56,13 +56,37 @@ def test_body_is_primary_and_can_abstain():
             classify(text + restricted, "测试报告")
 
 
+def test_distinct_advanced_evidence_and_single_sample():
+    body = "\n".join(f"合成验证步骤与结果记录{i}" for i in range(8))
+    def score(extra, rows=None):
+        return evaluate(response(rows, advanced=extra), "测试用例", 8, content=body)["ai_score"]
+    assert score([]) == 80
+    assert score([[1, 1, 2], [2, 2, 3], [3, 3, 3], [4, 6, 9]]) == 85
+    assert score([[1, 1, 2], [2, 3, 4], [3, 5, 6], [4, 7, 8]]) == 100
+    rows = [["met", "supported", 1]] * 8
+    rows[2] = ["partial", "incomplete", 2]
+    assert score([[1, 1, 2]], rows) == 72
+
+
+def test_corroboration_does_not_override_disagreement():
+    from app.rd_sample_score import reconcile_grade
+    rows = [["met", "supported", 1]] * 8
+    rows[0] = rows[1] = ["partial", "minor", 1]
+    first = evaluate(response(rows), "测试用例", 2)
+    assert sample.needs_verification(first)
+    assert reconcile_grade(first, evaluate(response(), "测试用例", 2))["verdict"] == "manual_review"
+    rows[1] = ["partial", "minor", 2]
+    assert reconcile_grade(first, evaluate(response(rows), "测试用例", 2))["verdict"] == "pass"
+    assert not sample.needs_verification(evaluate(response(rows, critical="missing"), "测试用例", 2))
+
+
 def test_exemption_requires_proof_and_normalizes_remaining_points():
     body = "测试报告\n\n测试用例全部通过\n数据"
     checks = [["met", "supported", 1]] * 8
     checks[3] = ["met", "inapplicable", 2]
     checks[4] = ["partial", "minor", 3]
     rated = evaluate(response(checks), "测试报告", 3, content=body)
-    assert rated["ai_score"] == round(82.5 / 85 * 100, 2)
+    assert rated["ai_score"] == round(82.5 / 85 * 80, 2)
     assert rated["dimensions"]["check_4"]["cap"] == 0
     assert rated["dimensions"]["check_1"]["applicable_points"] == 85
     for wrong in ("", "预期全部通过", body + "\n失败 2 项", body + "\n未执行部分用例", "全部通过"):
@@ -78,7 +102,7 @@ def test_exemption_requires_proof_and_normalizes_remaining_points():
 def test_no_default_language_penalty_or_generic_reason():
     for name, item in RUBRICS.items():
         if item.tier != "D":
-            assert evaluate(response(), name, 2)["ai_score"] == 100
+            assert evaluate(response(), name, 2)["ai_score"] == 80
     checks = [["met", "supported", 1]] * 8
     for row in (["partial", "incomplete", 1], ["partial", "unit_conflict", 1, 1],
                 ["partial", "hard_to_locate", 1, 2], ["partial", "term_conflict", 1, 3],
@@ -87,7 +111,7 @@ def test_no_default_language_penalty_or_generic_reason():
         with pytest.raises(ValueError, match="invalid_check_evidence"):
             evaluate(response(checks), "测试报告", 2)
     checks[7] = ["partial", "term_conflict", 1, 2]
-    assert evaluate(response(checks), "测试报告", 2)["ai_score"] == 98.75
+    assert evaluate(response(checks), "测试报告", 2)["ai_score"] == 79
     with pytest.raises(ValueError):
         evaluate(response(checks), "测试报告", 2, content="重复段落\n重复段落")
     checks[0] = checks[1] = ["partial", "minor", 1]
@@ -99,7 +123,7 @@ def test_critical_block_precedes_total():
         checks = [["met", "supported", 1]] * 8
         checks[3] = ["missing", "missing", 0]
         rated = evaluate(response(checks), genre, 1)
-        assert rated["ai_score"] == 85 and rated["verdict"] == "manual_review"
+        assert rated["ai_score"] == 68 and rated["verdict"] == "manual_review"
         assert rated["dimensions"]["check_1"]["review_items"] == [4]
     checks = [["met", "supported", 1]] * 8
     checks[4] = ["missing", "conflicting", 1]
@@ -401,6 +425,70 @@ def test_storage_ancestry_requires_live_wiki_and_exact_root(data, monkeypatch, f
         assert asyncio.run(reconcile([dict(node="a")], settings, Client(), 5))["calls"] == 0
 
 
+@pytest.mark.parametrize("fault", ["none", "wrong_ws", "wrong_root", "limit", "permission", "missing"])
+def test_paused_batch_follows_proven_edges_only(data, monkeypatch, fault):
+    from app import directory_repair as repair
+    from app.integrations import IntegrationError
+    from app.db import DirectoryRoot
+    _, settings = managed_setup(data, monkeypatch)
+    monkeypatch.setattr(repair, "upstream_wait", lambda *_: (None, "dingtalk_upstream_unavailable"))
+    with data.begin() as db:
+        db.add(DirectoryRoot(workspace_id="a", node_id="root"))
+        doc = db.get(Document, "a")
+        doc.storage_dentry_id = "123"
+        target = repair._signature(doc)
+    calls = []
+    class Client:
+        async def storage_links(self, keys):
+            calls.append("storage")
+            edges = {"123": ("a", "456"), "456": ("p", "789"),
+                     "789": ("other" if fault == "wrong_root" else "root", "")}
+            return {k: dict(node=edges[k][0], parent=edges[k][1], kind="FILE" if k == "123" else "FOLDER",
+                            deleted=False) for k in keys}
+        async def list_nodes(self, ws, operator, parent, token, max_results):
+            calls.append(parent)
+            if fault == "permission":
+                raise IntegrationError("dingtalk_permission_denied", "拒绝", 403)
+            if parent == "p" and not token:
+                return dict(parent_node_id=parent, items=[], next_token="next")
+            hit = dict(node_id="a" if parent == "p" else "p", workspace_id="b" if fault == "wrong_ws" else "a",
+                       type="FILE" if parent == "p" else "FOLDER", name=target[3] if parent == "p" else "合成目录",
+                       updated_at=target[4])
+            return dict(parent_node_id=parent, items=[] if fault == "missing" else [hit])
+    result = asyncio.run(repair._by_id([target], settings, Client(), 4 if fault == "limit" else 6))
+    assert result["calls"] == len(calls) <= 6
+    assert result["repaired"] == int(fault == "none")
+    if fault == "none":
+        assert calls[3:] == ["p", "p", "root"]
+    if fault == "limit":
+        assert len(calls) == 4
+        result = asyncio.run(repair._by_id([target], settings, Client(), 5))
+        assert result["repaired"] == 1 and calls[7:] == ["p", "root"]
+
+
+def test_managed_second_check_accounted_once(data, monkeypatch):
+    from app.db import DirectoryRoot
+    manager, settings = managed_setup(data, monkeypatch)
+    with data.begin() as db:
+        db.add(DirectoryRoot(workspace_id="a", node_id="root"))
+        doc = db.get(Document, "a")
+        doc.directory_pending, doc.parent_node_id = False, "root"
+    calls = []
+    async def complete(*args, **kwargs):
+        calls.append(1)
+        rows = [["met", "supported", 1]] * 8
+        rows[0], rows[1] = ["partial", "minor", 1], ["partial", "minor", len(calls)]
+        return response(rows)
+    monkeypatch.setattr(sample.NeoFlowChat, "complete", complete)
+    report = asyncio.run(sample.execute("2026-11", managed=True))
+    assert len(calls) == 2
+    assert (report["scored"], report["calls"], report["tokens"], report["pending"]) == (1, 2, 1012, 0)
+    with data() as db:
+        r = db.scalars(select(ReviewInstance)).one()
+        assert r.dimensions["check_1"]["verification"] == "corroborated"
+    assert asyncio.run(sample.execute("2026-11", managed=True))["calls"] == 2
+
+
 def test_only_zero_attempt_directory_run_can_resume_once(data, monkeypatch):
     from app.rd_review_db import ManagedReviewRun
     manager, settings = managed_setup(data, monkeypatch)
@@ -436,7 +524,7 @@ def test_held_review_is_audited_but_not_a_score(data, monkeypatch):
     with data.begin() as db:
         review = db.scalars(select(ReviewInstance)).one()
         assert review.rule_version == SAMPLE_VERSION and review.genre_source == "body"
-        assert review.ai_score == 85 and review.formal_score is None
+        assert review.ai_score == 68 and review.formal_score is None
         assert db.scalar(select(ReviewInstance.formal_score)) is None
         from app import main, metrics
         pending = main.reviews_list(verdict="manual_review", month="2026-11", offset=0, limit=10, db=db)
@@ -580,7 +668,7 @@ def test_approved_real_flow_with_synthetic_transport(data, monkeypatch):
     assert run(preview["manifest"])["calls"] == 1
     with data.begin() as db:
         review = db.scalars(select(ReviewInstance)).one()
-        assert review.ai_score == 95 and review.model_config_version == "v2"
+        assert review.ai_score == 76 and review.model_config_version == "v2"
         assert review.content_fingerprint and "合成测试" not in str(review.dimensions)
         assert db.get(BIDirtyNode, "a") and db.scalars(select(ReviewJob)).one().status == "succeeded"
         assert review.created_at.date() == utcnow().date()
@@ -590,14 +678,16 @@ def test_approved_real_flow_with_synthetic_transport(data, monkeypatch):
         db.flush()
         bi_projection.apply_projections(db, rows)
         parts, missing = _rd_month_parts(db, {"2026-11"}, {"a"})
-        assert not missing and parts["rd-month/2026-11"]["scoreSum"] == "95.0000"
+        assert not missing and parts["rd-month/2026-11"]["scoreSum"] == "76.0000"
+        assert parts["rd-month/2026-11"]["sample"] == dict(
+            departmentCount=7, coveredDepartments=1, minimumPerDepartment=0, pendingReviews=0)
         assert parts["rd-month/2026-11"]["scoredDocumentCount"] == 1
         legacy = bi_export._latest_review_subquery({"a"})
-        assert bi_export._review_qualities_by_month(db, legacy)["2026-11"]["averageAiScore"] == 95
+        assert bi_export._review_qualities_by_month(db, legacy)["2026-11"]["averageAiScore"] == 76
         from app import main, metrics
         results = main.reviews_list(verdict="", month="2026-11", offset=0, limit=10, db=db)
         assert results["items"][0]["upload_month"] == "2026-11"
-        assert metrics._latest_review_scores_by_period(db, "month", "2026") == {"2026-11": (95, 1)}
+        assert metrics._latest_review_scores_by_period(db, "month", "2026") == {"2026-11": (76, 1)}
         db.add(ReviewInstance(review_instance_id="next", node_id="a", ai_score=90, verdict="pass",
                               review_scope="full_content", created_at=datetime(2040, 1, 1, tzinfo=timezone.utc)))
         db.flush()

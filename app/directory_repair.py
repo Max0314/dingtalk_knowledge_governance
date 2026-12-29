@@ -1,6 +1,7 @@
 """Resolve only confirmed, same-workspace ancestry. Never infer a link from a name."""
 from collections import defaultdict
 from datetime import timedelta
+from math import gcd
 
 import httpx
 from sqlalchemy import false, select, true
@@ -9,6 +10,7 @@ from .bi_snapshot import CST
 from .db import DirectoryRoot, Document, SessionLocal, utcnow
 from .document_search import _parent_paths
 from .integrations import IntegrationError
+from .dingtalk_rate import upstream_wait
 
 
 def paths(db, docs):
@@ -76,6 +78,85 @@ def _attach(chain, root, wiki, signature):
         return True
 
 
+async def _verify_by_parent(complete, roots, client, operator, remaining):
+    """Use only the parents proven by storage. Page each parent once per cursor, never walk siblings."""
+    cache, visited, inaccessible = {}, set(), set()
+    # Persist only unfinished exact edges. Never store file names or response bodies.
+    with SessionLocal() as db:
+        snapshots = {r.workspace_id: (r.cursor or {}).get("targetPages", {}) for r in db.scalars(
+            select(DirectoryRoot).where(DirectoryRoot.workspace_id.in_({t[0] for t, _ in complete})))}
+    progress = defaultdict(dict)
+    calls = repaired = 0
+    details = {"fallback": "wiki.nodes"}
+    for target, chain in sorted(complete, key=lambda pair: len(pair[1])):
+        ws = target[0]
+        root, wiki = roots[ws], {}
+        # Check the leaf first. A deleted file must not cost a full ancestor check.
+        for node, parent in zip(chain, chain[1:] + [root]):
+            key = (ws, parent)
+            if key in inaccessible:
+                break
+            prior = snapshots.get(ws, {}).get(node, {})
+            resume = prior.get("token", "") if prior.get("parent") == parent else ""
+            hits, token = cache.get(key, ({}, resume))
+            steps = 0
+            while node not in hits and (key, token) not in visited and calls < remaining:
+                visited.add((key, token))
+                calls += 1
+                steps += 1
+                try:
+                    page = await client.list_nodes(ws, operator, parent, token, max_results=30)
+                except IntegrationError as exc:
+                    details.update(page_error=exc.code, page_status=exc.status_code)
+                    if exc.status_code in (403, 404):
+                        inaccessible.add(key)
+                        break
+                    return dict(calls=calls, repaired=repaired, directory_wait=True, **details)
+                except (httpx.RequestError, TimeoutError, TypeError, ValueError, AttributeError):
+                    return dict(calls=calls, repaired=repaired, directory_wait=True, page_error="page_invalid", **details)
+                if page.get("parent_node_id") != parent:
+                    inaccessible.add(key)
+                    break
+                for hit in page["items"]:
+                    child = hit.get("node_id")
+                    if isinstance(child, str) and child:
+                        hits[child] = hit if child not in hits else None
+                token = page.get("next_token") or ""
+                if not isinstance(token, str) or len(token) > 2048:
+                    inaccessible.add(key)
+                    break
+                cache[key] = (hits, token)
+                if not token or steps >= 3:
+                    break
+            if key not in inaccessible:
+                if node not in hits and token and (key, token) not in visited:
+                    progress[ws][node] = dict(parent=parent, token=token)
+                elif prior:
+                    progress[ws][node] = None
+            if key in inaccessible or not hits.get(node):
+                break
+            wiki[node] = hits[node]
+        else:
+            if _attach(chain, root, wiki, target):
+                repaired += 1
+            else:
+                details["changed_or_conflicting"] = details.get("changed_or_conflicting", 0) + 1
+    for ws, changes in progress.items():
+        with SessionLocal.begin() as db:
+            row = db.get(DirectoryRoot, ws, with_for_update=True)
+            if not row or row.node_id != roots[ws]:
+                continue
+            pages = dict((row.cursor or {}).get("targetPages", {}))
+            for node, value in changes.items():
+                if pages.get(node) == snapshots.get(ws, {}).get(node):
+                    pages.pop(node, None)
+                    if value:
+                        pages[node] = value
+            if pages != snapshots.get(ws, {}):
+                row.cursor = {**(row.cursor or {}), "targetPages": dict(list(pages.items())[-32:])}
+    return dict(calls=calls, repaired=repaired, **details)
+
+
 async def _by_id(targets, settings, client, limit):
     """Follow storage IDs upwards, then confirm every UUID and display name through Wiki."""
     with SessionLocal() as db:
@@ -83,6 +164,7 @@ async def _by_id(targets, settings, client, limit):
             DirectoryRoot.workspace_id.in_({t[0] for t in targets})))}
     operator = settings.dingtalk_sync_operator_id
     calls = repaired = 0
+    stage = "workspace"
     try:
         for ws in dict.fromkeys(t[0] for t in targets):
             if ws in known or calls + 3 > limit:
@@ -100,6 +182,7 @@ async def _by_id(targets, settings, client, limit):
                         db.add(DirectoryRoot(workspace_id=ws, node_id=info["root_node_id"]))
                 known[ws] = info["root_node_id"]
 
+        stage = "storage"
         pending = [(t, t[2], []) for t in targets if t[0] in known]
         links, complete = {}, []
         for _ in range(14):  # file + up to 12 ancestors + root
@@ -126,17 +209,33 @@ async def _by_id(targets, settings, client, limit):
             if not pending:
                 break
 
+        stage = "wiki"
         wiki, duplicates = {}, set()
-        for target, chain in complete:
+        for index, (target, chain) in enumerate(complete):
             needed = [key for key in chain if key not in wiki]
             if needed:
                 if calls >= limit:
                     continue
                 # Coalesce the remaining paths, keeping the first path intact.
                 ids = list(dict.fromkeys(needed + [k for _, path in complete for k in path if k not in wiki]))[:20]
-                calls += 1
+                try:
+                    pause = upstream_wait(settings, "wiki.batchQuery")
+                    if pause and pause[1] == "dingtalk_upstream_unavailable":
+                        raise IntegrationError(pause[1], "Wiki 批量查询冷却中。")
+                    calls += 1
+                    batch = await client.batch_query_wiki_nodes(ids, operator)
+                except IntegrationError as exc:
+                    if not (exc.code == "dingtalk_upstream_unavailable" or
+                            (exc.code == "dingtalk_nodes_batch_failed" and exc.status_code >= 500)):
+                        raise
+                    fallback = await _verify_by_parent(complete[index:], known, client, operator, limit-calls)
+                    fallback["calls"] += calls
+                    fallback["repaired"] += repaired
+                    fallback.update(directory_stage=stage, directory_error=exc.code,
+                                    directory_status=exc.status_code, complete_chains=len(complete))
+                    return fallback
                 wiki.update(dict.fromkeys(ids))
-                for hit in await client.batch_query_wiki_nodes(ids, operator):
+                for hit in batch:
                     key = hit.get("node_id")
                     if key in ids:
                         if wiki[key] is not None:
@@ -144,8 +243,9 @@ async def _by_id(targets, settings, client, limit):
                         wiki[key] = hit
             if not duplicates.intersection(chain) and _attach(chain, known[target[0]], wiki, target):
                 repaired += 1
-    except (IntegrationError, httpx.RequestError, TimeoutError):
-        return dict(calls=calls, repaired=repaired, directory_wait=True)
+    except (IntegrationError, httpx.RequestError, TimeoutError) as exc:
+        return dict(calls=calls, repaired=repaired, directory_wait=True, directory_stage=stage,
+                    directory_error=getattr(exc, "code", "network_error"), directory_status=getattr(exc, "status_code", 0))
     return dict(calls=calls, repaired=repaired)
 
 
@@ -169,8 +269,16 @@ async def reconcile(items, settings, client, limit):
                 other.append(item)
     result = dict(calls=0, repaired=0)
     if exact:
-        offset = (utcnow().astimezone(CST).date().toordinal() * 11) % len(exact)
-        result = await _by_id((exact[offset:] + exact[:offset])[:10], settings, client, limit)
+        # Vary the start even when the pool is divisible by eleven. Keep four open
+        # slots for files whose genre can only be established from their body.
+        day = utcnow().astimezone(CST).date().toordinal()
+        hinted = {item["node"] for item in items if item.get("genre")}
+        stride = next(n for n in range(10, 0, -1) if gcd(n, len(exact)) == 1)
+        offset = (day * stride) % len(exact)
+        rotated = exact[offset:] + exact[:offset]
+        preferred = [t for t in rotated if t[1] in hinted][:6]
+        chosen = preferred + [t for t in rotated if t not in preferred]
+        result = await _by_id(chosen[:10], settings, client, limit)
     if other and result["calls"] < limit and not result.get("directory_wait"):
         fallback = await _by_page(other, settings, client, limit - result["calls"])
         for key in ("calls", "repaired"):
@@ -297,7 +405,7 @@ async def _by_page(items, settings, client, limit):
                         doc.parent_node_id, doc.directory_pending, doc.path = parent, False, ""
                         repaired += 1
                     del targets[ws][node]
-                row.cursor = dict(index=(index+1) % len(choices), pages=pages, checked=checked)
+                row.cursor = dict(cursor, index=(index+1) % len(choices), pages=pages, checked=checked)
                 if not targets[ws]:
                     del targets[ws]
         if calls == before:

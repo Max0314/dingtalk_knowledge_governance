@@ -97,9 +97,13 @@ function registerDrawer(x, reviews){
       const r=d.reviews.find(row=>row.review_instance_id===x.review_instance_id);
       if(!r)throw Error('未找到该次评审。请刷新列表再试。');
       const dims=Object.entries(r.dimensions||{}).filter(([k,v])=>k!=='model'&&v?.label);
+      const score=r.dimensions?.check_1, advanced=Object.keys(score?.advanced||{});
+      const breakdown=score?.basic==null?'':`<p>基础项 ${esc(score.basic)} / 80 · 亮点 ${advanced.length*5} / 20</p>
+        <p class="hint">${advanced.length?advanced.map(esc).join('、'):'未记录额外亮点'}${score.verification?' · '+(score.verification==='corroborated'?'二次核验通过':'待人工确认'):''}</p>
+        <p class="hint">以下为原始权重分，按适用项折算至 80 分。</p>`;
       box.innerHTML=`<section class="gov-result"><b>${r.ai_score==null?'暂不计分':esc(r.ai_score)+' 分'}</b> ${esc(verdictText(r.verdict))}</section>`+
         meta([['知识库',x.workspace_name],['库所属部门',x.owner_department],['上传人',x.uploader_name],['上传月',x.upload_month],['评审时间',beijingTime(r.created_at)],['文体',r.genre],['规则版本',r.rule_version],['模型版本',r.model_config_version]])+
-        `<h3>检查项</h3>${dims.map(([,v])=>`<div class="gov-check"><span>${esc(v.label)}</span><b>${v.reason==='inapplicable'?'不适用':esc(v.score??'—')+' / '+esc(v.cap??'—')}</b></div>`).join('')||'<p>无分项记录</p>'}
+        `${breakdown}<h3>检查项</h3>${dims.map(([,v])=>`<div class="gov-check"><span>${esc(v.label)}</span><b>${v.reason==='inapplicable'?'不适用':esc(v.score??'—')+' / '+esc(v.cap??'—')}</b></div>`).join('')||'<p>无分项记录</p>'}
         <h3>问题与复核依据</h3>${(r.findings||[]).map(f=>`<p>${esc(f.message)}${f.deduction?'（扣 '+esc(f.deduction)+' 分）':''}</p>`).join('')||'<p class="hint">无问题记录</p>'}`;
     }catch(e){
       if(aborted(e))return;
