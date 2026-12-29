@@ -63,14 +63,14 @@ async def run_month(month, settings, calls, result):
         items = [i for i in items if not sample.closed(before["byDepartment"].get(i["dept"], {}),
                                                         plan[i["dept"]]["target"])]
         result["inspected"] = len(items)
-    if not items:
-        return "idle"
-    if calls:
+    if items and calls:
         try:
             result.update(await reconcile(items, settings, DingtalkClient(settings), calls))
         except IntegrationError:
             result["directory_wait"] = True
     report = await sample.execute(month, managed=True, pool=(items, plan))
+    if report.get("recovery"):
+        result["output_recovery"] = report["candidates"]
     outcomes = report.get("outcomes", {})
     result["outcomes"] = dict(outcomes)
     result.update(eligible=report["candidates"], scored=report["scored"]-before["scored"],
@@ -85,7 +85,7 @@ async def run_month(month, settings, calls, result):
             result["reason"] = key
             return "deferred"
     if report["candidates"] == 0:
-        return "waiting_directory"
+        return "waiting_directory" if items else "idle"
     if result["skipped"] and not result["scored"]:
         return "needs_attention"
     return "complete"

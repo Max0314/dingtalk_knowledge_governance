@@ -13,6 +13,7 @@ import uuid
 
 import httpx
 from sqlalchemy import false, func, select
+from sqlalchemy.orm import aliased
 
 from .bi_models import BIFileFact
 from .bi_projection import install_change_hooks
@@ -32,6 +33,7 @@ from .service import active_model, is_robot_uploader, robot_keys
 
 # Limits per ten requested scores, always subject to the shared monthly ledger.
 MAX_CALLS, MAX_CANDIDATES, MAX_TOKENS = 14, 28, 48000
+OUTPUT_FAILURES = frozenset({"invalid_response", "model_output_incomplete", "invalid_check_evidence"})
 SENSITIVE = re.compile(r"绝密|机密|保密协议|不得外传|身份证号|银行卡号|密码\s*[:：=]|合同编号|薪酬|"
                        r"(?<!\d)1[3-9]\d{9}(?!\d)|(?<!\d)\d{17}[0-9Xx](?!\d)")
 
@@ -260,7 +262,8 @@ def unresolved(db, *, today=False):
     return bool(db.scalar(stmt.limit(1)))
 
 
-def reserve(db, item, settings, node_scope, job_id, reserved, version, target, fingerprint, *, verification=False):
+def reserve(db, item, settings, node_scope, job_id, reserved, version, target, fingerprint, *,
+            verification=False, recovery=False):
     if _control(db).active_batch:
         raise PilotError("other_review_running")
     batch = ledger(item["month"])
@@ -281,10 +284,14 @@ def reserve(db, item, settings, node_scope, job_id, reserved, version, target, f
     frozen(db, item, settings, node_scope)
     # A sent or unsettled model call also consumes the fingerprint, including
     # when a different node in another upload month has identical content.
-    if verification:
+    if verification or recovery:
         first = db.get(RDPilotCall, (job_id, "official", 1), with_for_update=True)
-        if (not first or first.sample_fingerprint != fingerprint or first.code != "checking"
+        allowed = OUTPUT_FAILURES if recovery else {"checking"}
+        if (not first or first.sample_fingerprint != fingerprint or first.code not in allowed
                 or first.state != "settled" or db.get(RDPilotCall, (job_id, "official", 2))):
+            raise PilotError("duplicate_content")
+        if recovery and db.scalar(select(ReviewInstance.review_instance_id).where(
+                ReviewInstance.content_fingerprint == fingerprint, ReviewInstance.review_scope == "full_content").limit(1)):
             raise PilotError("duplicate_content")
     elif (db.scalar(select(RDPilotCall.sample_id).where(RDPilotCall.sample_fingerprint == fingerprint))
             or db.scalar(select(ReviewInstance.review_instance_id).where(
@@ -292,8 +299,8 @@ def reserve(db, item, settings, node_scope, job_id, reserved, version, target, f
         raise PilotError("duplicate_content")
     if model_config(db)[1] != version:
         raise PilotError("model_changed")
-    db.add(RDPilotCall(batch_id=batch.id, sample_id=job_id, variant="official", attempt=2 if verification else 1,
-                       sample_department=item["dept"], sample_fingerprint=None if verification else fingerprint,
+    db.add(RDPilotCall(batch_id=batch.id, sample_id=job_id, variant="official", attempt=2 if verification or recovery else 1,
+                       sample_department=item["dept"], sample_fingerprint=None if verification or recovery else fingerprint,
                        state="sent", reserved=reserved))
 
 
@@ -341,14 +348,22 @@ def over_reservation(completion, reserved):
             or completion.usage.input_tokens > reserved - OUTPUT_LIMIT)
 
 
-async def process(item, settings, node_scope, client, model, version, fingerprints, target):
+async def process(item, settings, node_scope, client, model, version, fingerprints, target, *, recovery=False):
     job_id = sample_id(item["month"], item["node"])
     with SessionLocal.begin() as db:
         if _control(db).active_batch:
             raise PilotError("other_review_running")
         job = db.get(ReviewJob, job_id, with_for_update=True)
         now = utcnow()
-        if ((job and (not settings.rd_managed_enabled or not _may_resume(job, now)))
+        if recovery:
+            first = db.get(RDPilotCall, (job_id, "official", 1))
+            if (not settings.rd_managed_enabled or node_scope or not job or job.status != "skipped"
+                    or job.trigger != SAMPLE_TRIGGER or job.result_review_instance_id or not first
+                    or first.state != "settled" or first.code not in OUTPUT_FAILURES or job.error_code != first.code
+                    or first.batch_id != ledger(item["month"]).id or first.sample_department != item["dept"]
+                    or not first.sample_fingerprint or db.get(RDPilotCall, (job_id, "official", 2))):
+                return "already_attempted", False, None
+        elif ((job and (not settings.rd_managed_enabled or not _may_resume(job, now)))
                 or db.get(RDPilotCall, (job_id, "official", 1))):
             return "already_attempted", False, None
         doc = frozen(db, item, settings, node_scope)
@@ -371,7 +386,7 @@ async def process(item, settings, node_scope, client, model, version, fingerprin
         genre, genre_source = classify(content, item["genre"])
         messages, positions, reserved = prompt(content, genre)
         with SessionLocal.begin() as db:
-            reserve(db, item, settings, node_scope, job_id, reserved, version, target, fingerprint)
+            reserve(db, item, settings, node_scope, job_id, reserved, version, target, fingerprint, recovery=recovery)
         fingerprints.add(fingerprint)
         completion = await model.complete(messages, max_tokens=OUTPUT_LIMIT, structured=True)
         if over_reservation(completion, reserved):
@@ -379,7 +394,7 @@ async def process(item, settings, node_scope, client, model, version, fingerprin
         else:
             rated = evaluate(completion, genre, positions, content=content)
             code = "manual_review" if rated["verdict"] == "manual_review" else "scored"
-            if settings.rd_managed_enabled and needs_verification(rated):
+            if settings.rd_managed_enabled and not recovery and needs_verification(rated):
                 # Atomic transition. No unreserved retry, no second download, no exposure of the first score.
                 try:
                     with SessionLocal.begin() as db:
@@ -437,7 +452,7 @@ async def process(item, settings, node_scope, client, model, version, fingerprin
                 doc.genre, doc.genre_source = review.genre, review.genre_source
                 job.result_review_instance_id = review.review_instance_id
         if completion:
-            settle(db, job_id, completion, code)
+            settle(db, job_id, completion, code, attempt=2 if recovery else 1)
         if verification:
             settle(db, job_id, verification, check_code, attempt=2)
         job.status = "succeeded" if job.result_review_instance_id else "failed" if stop else "skipped"
@@ -445,9 +460,34 @@ async def process(item, settings, node_scope, client, model, version, fingerprin
                 and not completion and not db.get(RDPilotCall, (job_id, "official", 1))):
             job.status = "deferred"
         job.error_code = "" if job.result_review_instance_id else code[:64]
+        if recovery and not completion and (stop or code in {"department_closed", "department_budget"}):
+            if not db.get(RDPilotCall, (job_id, "official", 2)):
+                job.status, job.error_code = "skipped", db.get(RDPilotCall, (job_id, "official", 1)).code
         job.lease_until = None
         job.finished_at = utcnow()
     return code, stop, completion.usage.total_tokens if completion else None
+
+
+def recovery_pool(db, settings, month):
+    """Only previously settled schema failures, never a rescan or a retry of a usable review."""
+    c, j, retry = RDPilotCall, ReviewJob, aliased(RDPilotCall)
+    candidates = db.execute(select(j.node_id, c.sample_department).select_from(c)
+        .prefix_with("/*+ MAX_EXECUTION_TIME(1200) */ STRAIGHT_JOIN", dialect="mysql")
+        .with_hint(c, "FORCE INDEX (ix_kg_rd_pilot_calls_batch)", dialect_name="mysql")
+        .join(j, j.job_id == c.sample_id).where(c.batch_id == ledger(month).id, c.attempt == 1,
+            c.variant == "official", c.state == "settled", c.code.in_(OUTPUT_FAILURES),
+            c.sample_fingerprint.is_not(None), j.trigger == SAMPLE_TRIGGER, j.error_code == c.code,
+            j.status == "skipped", j.result_review_instance_id == "",
+            ~select(retry.sample_id).where(retry.sample_id == c.sample_id, retry.variant == "official",
+                                           retry.attempt == 2).exists())
+        .order_by(c.created_at, c.sample_id).limit(64)).all()
+    if not candidates:
+        return [], {}
+    org = _members(db, [month]).get(month)
+    if not org:
+        raise PilotError("rd_organization_snapshot_missing")
+    plan = {dept: dict(target=10) for dept in org}
+    return verified_pool(db, settings, month, ([dict(node=n, dept=d) for n, d in candidates], plan))
 
 
 def verified_pool(db, settings, month, pool):
@@ -472,22 +512,29 @@ def verified_pool(db, settings, month, pool):
     return selected, plan
 
 
-async def execute(month, *, node_scope=False, approved=None, managed=False, pool=None):
+async def execute(month, *, node_scope=False, approved=None, managed=False, pool=None, recover_only=False):
     settings = get_settings()
     install_change_hooks()
     with SessionLocal() as db:
         if managed and (not settings.rd_managed_enabled or node_scope or approved):
             raise PilotError("managed_scope_required")
-        if pool is not None and not managed:
+        if (pool is not None or recover_only) and not managed:
             raise PilotError("managed_scope_required")
-        items, plan = (verified_pool(db, settings, month, pool) if pool is not None
-                       else select_sample(db, settings, month, node_scope, exclude_jobs=managed))
+        if recover_only:
+            items, plan = [], {}
+        else:
+            items, plan = (verified_pool(db, settings, month, pool) if pool is not None
+                           else select_sample(db, settings, month, node_scope, exclude_jobs=managed))
+        recovery = recover_only or (managed and pool is not None and not items)
+        if recovery:
+            items, plan = recovery_pool(db, settings, month)
+            items = items[:3]
         config, version = model_config(db)
         summary = status(db, month)
         patterns = recurring_deductions(db, month)
     manifest = digest([items, version, node_scope, plan, MAX_TOKENS, MAX_CALLS, OUTPUT_LIMIT, settings.rd_pilot_monthly_token_cap,
                        SAMPLE_VERSION])
-    report = dict(month=month, manifest=manifest, candidates=len(items), departments=len({i["dept"] for i in items}),
+    report = dict(month=month, recovery=recovery, manifest=manifest, candidates=len(items), departments=len({i["dept"] for i in items}),
                   nodeScope=node_scope, model=config.model_id, version=version, plan=plan,
                   recurringDeductions=patterns, **summary)
     if (not approved and not managed) or (managed and not items):
@@ -522,7 +569,8 @@ async def execute(month, *, node_scope=False, approved=None, managed=False, pool
             checked += 1
             target = plan[dept]["target"]
             try:
-                code, stop, used = await process(item, settings, node_scope, client, model, version, fingerprints, target)
+                code, stop, used = await process(item, settings, node_scope, client, model, version, fingerprints, target,
+                                                recovery=recovery)
             except PilotError as exc:
                 code, stop, used = exc.code, exc.code == "other_review_running", None
             results[code] += 1

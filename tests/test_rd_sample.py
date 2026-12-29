@@ -489,6 +489,45 @@ def test_managed_second_check_accounted_once(data, monkeypatch):
     assert asyncio.run(sample.execute("2026-11", managed=True))["calls"] == 2
 
 
+@pytest.mark.parametrize("mode", ["resolved", "changed", "invalid_again", "unsettled"])
+def test_output_recovery_is_indexed_once_only_and_fingerprint_bound(data, monkeypatch, mode):
+    from app.db import DirectoryRoot
+    _, settings = managed_setup(data, monkeypatch)
+    with data.begin() as db:
+        db.add(DirectoryRoot(workspace_id="a", node_id="root"))
+        doc = db.get(Document, "a")
+        doc.directory_pending, doc.parent_node_id = False, "root"
+    sent = []
+    async def complete(*args, **kwargs):
+        sent.append(1)
+        return response()
+    async def broken(*args, **kwargs):
+        sent.append(1)
+        return Completion("{}", "stop", Usage(400, 106, 506), "digest", 20)
+    monkeypatch.setattr(sample.NeoFlowChat, "complete", broken)
+    asyncio.run(sample.execute("2026-11", managed=True))
+    if mode == "changed":
+        async def content(*args, **kwargs):
+            return "合成测试报告\n测试范围和环境。\n测试结果与遗留问题。\n" + "新合成材料。" * 20, "test"
+        monkeypatch.setattr(sample, "fetch_document_content", content)
+    if mode == "unsettled":
+        with data.begin() as db:
+            db.scalars(select(RDPilotCall)).one().state = "sent"
+    if mode == "resolved":
+        monkeypatch.setattr(sample.NeoFlowChat, "complete", complete)
+    def no_scan(*args, **kwargs):
+        raise AssertionError("monthly rescan")
+    monkeypatch.setattr(sample, "select_sample", no_scan)
+    for _ in range(2):
+        report = asyncio.run(sample.execute("2026-11", managed=True, recover_only=True))
+    assert report["candidates"] == 0
+    assert len(sent) == (2 if mode in {"resolved", "invalid_again"} else 1)
+    with data() as db:
+        ledger = db.scalars(select(RDPilotCall).order_by(RDPilotCall.attempt)).all()
+        assert len(ledger) == len(sent) and ledger[0].code == "invalid_response"
+        assert report["scored"] == (1 if mode == "resolved" else 0)
+
+
 def test_only_zero_attempt_directory_run_can_resume_once(data, monkeypatch):
     from app.rd_review_db import ManagedReviewRun
     manager, settings = managed_setup(data, monkeypatch)
